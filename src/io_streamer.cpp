@@ -1,0 +1,999 @@
+#include "q4ios/io_streamer.h"
+#include "posix_io.h"
+#include "transfer.h"
+#ifdef Q4IOS_TESTING
+#include "io_faults.h"
+#endif
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
+#include <os/proc.h>
+#endif
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <functional>
+#include <list>
+#include <numeric>
+#include <thread>
+#include <unordered_map>
+
+namespace q4ios {
+using namespace detail;
+std::optional<uint64_t> availableMemory() {
+#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
+    return os_proc_available_memory();
+#elif defined(Q4IOS_TESTING)
+    if (test::availableMemory) return test::availableMemory();
+#endif
+    return std::nullopt;
+}
+namespace {
+using Read = std::shared_ptr<Transfer>;
+using Job = std::function<void(int)>;
+constexpr unsigned maxWorkers = 8;
+
+// A descriptor per thread, with distinct urgent and prediction queues. Drain
+// both on shutdown, including jobs with an already submitted GPU consumer.
+class Workers {
+    struct Task {
+        Job run;
+        const Transfer* prediction; // owned by the queued closure
+    };
+    std::mutex lock_;
+    std::condition_variable wake_;
+    std::list<Task> demand_, predictions_;
+    bool stopping_ = false;
+    std::vector<std::thread> threads_;
+
+    void run(Fd fd) {
+        for (;;) {
+            Job task;
+            {
+                std::unique_lock hold(lock_);
+                wake_.wait(hold, [&] { return stopping_ || !demand_.empty() || !predictions_.empty(); });
+                auto& q = demand_.empty() ? predictions_ : demand_;
+                if (q.empty()) return;
+                task = std::move(q.front().run);
+                q.pop_front();
+            }
+            task(fd.value);
+        }
+    }
+    void stop() {
+        {
+            std::lock_guard hold(lock_);
+            stopping_ = true;
+        }
+        wake_.notify_all();
+        for (auto& t : threads_) t.join();
+    }
+public:
+    Workers(const ModelFiles& files, Role role, unsigned count, bool noCache = false) {
+        check(count >= 1 && count <= maxWorkers, "io_split must be 1..8");
+        try {
+            for (unsigned i = 0; i < count; ++i)
+                threads_.emplace_back(&Workers::run, this, Fd(files.openReader(role, noCache)));
+        } catch (...) {
+            stop();
+            throw;
+        }
+    }
+    ~Workers() { stop(); }
+    void submit(Job job, const Transfer* prediction = nullptr) {
+#ifdef Q4IOS_TESTING
+        if (test::onSubmit) test::onSubmit(job);
+#endif
+        {
+            std::lock_guard hold(lock_);
+            (prediction ? predictions_ : demand_).push_back({std::move(job), prediction});
+        }
+        wake_.notify_one();
+    }
+    void promote(const Transfer* read) {
+        std::lock_guard hold(lock_);
+        auto it = std::find_if(predictions_.begin(), predictions_.end(),
+                               [read](const Task& task) { return task.prediction == read; });
+        // If a worker already took this job there is nothing left to promote.
+        if (it != predictions_.end()) demand_.splice(demand_.end(), predictions_, it);
+    }
+};
+
+struct Slot {
+    MetalBuffer buffer;
+    std::size_t offset;
+    SharedEvent ready;
+    uint64_t generation = 0;
+    std::shared_ptr<Fence> fence = std::make_shared<Fence>();
+    std::weak_ptr<Transfer> owner;
+    uint32_t candidate = UINT32_MAX;
+
+    bool retired() const {
+        return owner.expired() && fence->releasedByOwner.load(std::memory_order_acquire)
+               && fence->complete();
+    }
+};
+
+// All mutation of the ring is under its streamer's lock. GPU callbacks and
+// readers only release ownership. The sequence counter prevents missed wakeups.
+class Ring {
+    std::vector<Slot> slots_;
+    MetalBuffer status_;
+    std::size_t next_ = 0, bytes_;
+    uint64_t scanned_ = 0;
+public:
+    std::shared_ptr<std::atomic<uint64_t>> released = std::make_shared<std::atomic<uint64_t>>(0);
+    Ring(const MetalContext& metal, unsigned count, std::size_t bytes, bool ple = false)
+        : bytes_(bytes) {
+        check(count && count <= 10496, "invalid ring capacity");
+        status_ = metal.resident(up(count*4, page));
+        MetalBuffer arena;
+        if (ple) arena = metal.staging(up(count*4096, page));
+        for (unsigned i = 0; i < count; ++i) {
+            Slot slot;
+            slot.buffer = ple ? arena : metal.staging(bytes);
+            slot.offset = ple ? i*4096 : 0;
+            slot.ready = metal.event();
+            slots_.push_back(std::move(slot));
+        }
+    }
+    void consider(const Read& read, uint32_t key) {
+        slots_[read->statusOffset/4].candidate = key;
+    }
+    template<class Promote>
+    void retire(Promote promote) {
+        auto epoch = released->load();
+        if (scanned_ == epoch) return;
+        auto status = static_cast<const uint32_t*>(status_.contents());
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            auto& s = slots_[i];
+            if (s.candidate == UINT32_MAX || !s.retired()) continue;
+            if (status[i]) promote(s.candidate, s.buffer);
+            s.candidate = UINT32_MAX;
+        }
+        scanned_ = epoch;
+    }
+    Read acquire() {
+        for (unsigned j = 0; j < slots_.size(); ++j) {
+            std::size_t i = next_;
+            next_ = (next_+1)%slots_.size();
+            auto& s = slots_[i];
+            // Expiration includes the pread job, every CPU handle, and every
+            // command's completion handler. Never reclaim via generation alone.
+            if (s.candidate != UINT32_MAX || !s.retired()) continue;
+            if (s.fence->failed) s.fence = std::make_shared<Fence>();
+            check(s.generation != UINT64_MAX, "slot generation exhausted");
+            auto r = std::make_shared<Transfer>();
+            r->buffer = s.buffer;
+            r->offset = s.offset;
+            r->status = status_;
+            r->statusOffset = i*4;
+            r->bytes = bytes_;
+            r->available = s.ready;
+            r->generation = ++s.generation;
+            r->fence = s.fence;
+            s.fence->releasedByOwner.store(false, std::memory_order_relaxed);
+            r->released = released;
+            s.owner = r;
+            return r;
+        }
+        return {};
+    }
+};
+
+struct ReadMeter {
+    std::mutex lock;
+    uint64_t start=0, active=0, bytes=0, ns=0;
+    void begin() {
+        std::lock_guard hold(lock);
+        if (!active++) start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
+    void end(size_t count) {
+        std::lock_guard hold(lock);
+        bytes+=count;
+        if (!--active) ns+=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start;
+    }
+};
+void readExpert(int fd, const Read& r, uint64_t offset, ReadMeter& meter) {
+    try {
+        check(!r->cancelled, "discarded prediction");
+        meter.begin();
+        try { preadAll(fd, r->buffer.contents(), r->bytes, offset); }
+        catch (...) { meter.end(0); throw; }
+        meter.end(r->bytes);
+        check(!r->cancelled, "discarded prediction");
+    } catch (...) {
+        r->publish(std::current_exception());
+        return;
+    }
+    r->publish();
+}
+
+uint64_t subtract(uint64_t remaining, uint64_t charge) {
+    return remaining > charge ? remaining-charge : 0;
+}
+int64_t headroomSlots(const IoOptions& options, uint32_t stride) {
+    auto available = availableMemory();
+    if (!available) return INT64_MAX/stride;
+    // Widen the subtraction so even a UINT64_MAX reservation stays a deficit.
+    const auto bytes = static_cast<__int128>(*available) - options.guardBytes - options.unallocatedBytes();
+    const int64_t delta = std::clamp<__int128>(bytes, INT64_MIN, INT64_MAX);
+    // Division truncates toward zero. A partial slot shortfall costs a full slot.
+    return delta/stride - (delta%stride < 0);
+}
+} // namespace
+
+ReadTicket::ReadTicket(Read r) : transfer_(std::move(r)) {}
+void ReadTicket::wait() const {
+    check(bool(transfer_), "empty read ticket");
+    transfer_->published.wait(false, std::memory_order_acquire);
+    transfer_->checkPublished();
+}
+bool ReadTicket::ready() const {
+    return transfer_ && transfer_->published.load(std::memory_order_acquire);
+}
+const void* ReadTicket::data() const {
+    wait();
+    return static_cast<const std::byte*>(transfer_->buffer.contents())+transfer_->offset;
+}
+std::size_t ReadTicket::size() const { return transfer_ ? transfer_->bytes : 0; }
+uint64_t ReadTicket::generation() const { return transfer_ ? transfer_->generation : 0; }
+uint64_t ReadTicket::lastGpuUse() const { return transfer_ ? transfer_->fence->last.load() : 0; }
+bool ReadTicket::pinned() const { return transfer_ && transfer_->hot; }
+
+namespace {
+constexpr std::size_t embedRows = 4096;
+
+struct CoreLayout {
+    const ModelFiles& files;
+    const CoreEntry* embedding;
+    std::size_t limit, bytes;
+
+    CoreLayout(const ModelFiles& f, std::size_t slabLimit)
+        : files(f), embedding(&f.find("model.language_model.embed_tokens.weight")),
+          limit(slabLimit ? slabLimit : SIZE_MAX), bytes(f.header(Role::Core).fileBytes) {
+        limit -= limit%page;
+        check(limit >= page, "slab too small");
+        bool cache = embedding->dims[0] > embedRows;
+#ifdef Q4IOS_TESTING
+        cache |= test::cacheMiniEmbeddings;
+#endif
+        if (cache) bytes -= embedding->length;
+        else embedding = nullptr;
+    }
+
+    // Plan and load use the same row boundaries, including slack for rows
+    // that straddle the device's maximum buffer length.
+    std::size_t split(auto bind) const {
+        std::size_t cursor = 0, capacity = 0, allocated = 0;
+        for (const auto& e : files.entries()) {
+            if (&e == embedding) continue;
+            check(e.rowBytes <= limit, "single row exceeds buffer cap");
+            for (uint64_t pos = 0; pos < e.length;) {
+                cursor = up(cursor, 256);
+                if (cursor+e.rowBytes > capacity) {
+                    auto remaining = files.header(Role::Core).fileBytes-e.offset-pos;
+                    if (embedding && e.offset < embedding->offset) remaining -= embedding->length;
+                    capacity = std::min<std::size_t>(limit, up(remaining, page));
+                    allocated += capacity;
+                    cursor = 0;
+                }
+                auto n = std::min<std::size_t>(e.length-pos, (capacity-cursor)/e.rowBytes*e.rowBytes);
+                bind(e, pos, n, cursor, capacity);
+                pos += n;
+                cursor += n;
+            }
+        }
+        return allocated;
+    }
+};
+} // namespace
+
+struct ResidentCoreLoader::EmbeddingCache {
+    Fd fd;
+    const CoreEntry& entry;
+    std::mutex lock;
+    std::array<uint32_t,embedRows> ids;
+    std::array<bool,embedRows> referenced{};
+    std::size_t hand = 0;
+    std::vector<std::byte> data;
+
+    static std::size_t bytes(const CoreEntry& e) {
+        return up(sizeof(EmbeddingCache),page) + up(embedRows*e.rowBytes,page);
+    }
+    EmbeddingCache(Fd reader, const CoreEntry& e)
+        : fd(std::move(reader)), entry(e), data(embedRows*e.rowBytes) {
+        ids.fill(UINT32_MAX);
+    }
+    const std::byte* row(uint32_t id) {
+        check(id < entry.dims[0], "token outside vocabulary");
+        auto slot = std::size_t(std::find(ids.begin(),ids.end(),id)-ids.begin());
+        if (slot == embedRows) {
+            while (referenced[hand]) {
+                referenced[hand] = false;
+                hand = (hand+1)%embedRows;
+            }
+            slot = hand;
+            hand = (hand+1)%embedRows;
+            ids[slot] = UINT32_MAX; // A failed pread can leave a partial row.
+            preadAll(fd.value,data.data()+slot*entry.rowBytes,entry.rowBytes,
+                     entry.offset+uint64_t(id)*entry.rowBytes);
+            ids[slot] = id;
+        }
+        referenced[slot] = true;
+        return data.data()+slot*entry.rowBytes;
+    }
+};
+
+std::size_t ResidentCoreLoader::plannedBytes(const ModelFiles& files, std::size_t slabLimit) {
+    CoreLayout plan(files,slabLimit);
+    auto slabs = plan.bytes <= plan.limit ? up(plan.bytes,page) : plan.split([](auto&&...) {});
+    return slabs + (plan.embedding ? EmbeddingCache::bytes(*plan.embedding) : 0);
+}
+
+ResidentCoreLoader::ResidentCoreLoader(const ModelFiles& files, const MetalContext& metal,
+                                       std::size_t slabLimit) : files_(files), bindings_(files.entries().size()) {
+    Fd fd(files.openReader(Role::Core));
+    CoreLayout plan(files,std::min(metal.maxBufferLength(),slabLimit ? slabLimit : SIZE_MAX));
+    MetalBuffer slab;
+    if (plan.bytes <= plan.limit) {
+        // Two contiguous reads close the hole left by the embedding matrix.
+        slab = metal.resident(up(plan.bytes,page));
+        auto* dst = static_cast<std::byte*>(slab.contents());
+        auto before = plan.embedding ? plan.embedding->offset : plan.bytes;
+        preadAll(fd.value,dst,before,0);
+        if (plan.embedding)
+            preadAll(fd.value,dst+before,plan.bytes-before,before+plan.embedding->length);
+        for (const auto& e : files.entries()) {
+            if (&e == plan.embedding) continue;
+            auto skip = plan.embedding && e.offset > before ? plan.embedding->length : 0;
+            bindings_[&e-files.entries().data()].push_back({slab,e.offset-skip,e.length,0});
+        }
+        allocated_ = slab.size();
+    } else {
+        allocated_ = plan.split([&](const CoreEntry& e, size_t pos, size_t n, size_t cursor, size_t capacity) {
+            if (!cursor) slab = metal.resident(capacity);
+            preadAll(fd.value,static_cast<std::byte*>(slab.contents())+cursor,n,e.offset+pos);
+            bindings_[&e-files.entries().data()].push_back({slab,cursor,n,pos/e.rowBytes});
+        });
+    }
+    if (plan.embedding) embedding_ = std::make_shared<EmbeddingCache>(std::move(fd),*plan.embedding);
+    allocated_ += embedCacheBytes();
+    charge_ = files_.chargeCore(allocated_);
+}
+std::size_t ResidentCoreLoader::embedRowBytes() const {
+    return embedding_ ? embedding_->entry.rowBytes : 0;
+}
+std::size_t ResidentCoreLoader::embedCacheBytes() const {
+    return embedding_ ? EmbeddingCache::bytes(embedding_->entry) : 0;
+}
+void ResidentCoreLoader::gatherEmbeddings(std::span<const uint32_t> ids, std::span<std::byte> dst) const {
+    const auto stride = embedRowBytes();
+    check(embedding_ && !ids.empty() && ids.size() <= 64 && dst.size() == ids.size()*stride,
+          "invalid embedding gather");
+    std::lock_guard hold(embedding_->lock);
+    for (auto id : ids) {
+        std::memcpy(dst.data(),embedding_->row(id),stride);
+        dst = dst.subspan(stride);
+    }
+}
+std::span<const TensorSlice> ResidentCoreLoader::tensor(std::string_view name) const {
+    return bindings_.at(&files_.find(name)-files_.entries().data());
+}
+
+struct ExpertStreamer::Impl {
+    ModelFiles files;
+    MetalContext metal;
+    IoOptions options;
+    Header h;
+    std::mutex lock;
+    Ring ring;
+    std::vector<std::weak_ptr<Transfer>> active;
+    std::vector<Read> hot;
+    std::vector<uint32_t> pinned, order;
+    enum class Recency : uint8_t { Cold, Seen, Admitted, Referenced };
+    std::vector<Recency> recency;
+    std::vector<uint32_t> clock;
+    std::vector<MetalBuffer> vacant;
+    size_t hand = 0;
+    std::unordered_map<uint32_t, Read> speculative;
+    IoStats counters{};
+    ReadMeter meter;
+    bool allowPrediction = true;
+    Workers workers;
+
+    Impl(const ModelFiles& f, const MetalContext& m, IoOptions opt)
+        : files(f), metal(m), options(opt), h(files.header(Role::Routed)),
+          ring(m, opt.slots, h.recordStride), active(h.recordCount), hot(h.recordCount),
+          recency(h.recordCount),
+          workers(files, Role::Routed, opt.ioSplit, opt.noCache) {
+        check(opt.slots <= h.recordCount, "ring larger than expert set");
+        pinned.reserve(h.recordCount);
+        clock.reserve(h.recordCount);
+        for (auto rank : files.ranking()) order.push_back(rank.layer*h.experts+rank.expert);
+        prioritizeDraft();
+    }
+    void prioritizeDraft() {
+        std::stable_partition(order.begin(), order.end(), [&](uint32_t k) {
+            return (k >= h.recordCount-h.experts) == options.pinDraft;
+        });
+    }
+    size_t capacity() const { return pinned.size()+clock.size()+vacant.size(); }
+    void consider(const Read& read, uint32_t k) {
+        if ((!clock.empty() || !vacant.empty()) && k < h.recordCount-h.experts)
+            ring.consider(read, k);
+    }
+    void retire() {
+        ring.retire([&](uint32_t k, MetalBuffer& buffer) {
+            if (hot[k] || (clock.empty() && vacant.empty())) return;
+            if (vacant.empty() && recency[k] == Recency::Cold) {
+                recency[k] = Recency::Seen;
+                return;
+            }
+            auto read = std::make_shared<Transfer>();
+            read->fence = std::make_shared<Fence>();
+            if (!vacant.empty()) {
+                read->buffer = std::move(vacant.back());
+                vacant.pop_back();
+                clock.push_back(k);
+            } else {
+                auto victim = clockVictim();
+                if (!victim) return;
+                read->buffer = hot[*victim]->buffer;
+                hot[*victim].reset();
+                recency[*victim] = Recency::Cold;
+                *victim = k;
+                ++counters.evictions;
+            }
+            std::swap(read->buffer, buffer);
+            read->bytes = h.recordStride;
+            read->hot = true;
+            read->publish();
+            hot[k] = std::move(read);
+            recency[k] = Recency::Admitted;
+            ++counters.promotions;
+        });
+    }
+    bool idle(uint32_t k) const {
+        auto& read = hot[k];
+        if (read.use_count() != 1) return false;
+        std::lock_guard hold(read->fence->commit);
+        return read->fence->complete();
+    }
+    uint32_t* clockVictim() {
+        for (size_t i = 0; i < 2*clock.size(); ++i) {
+            if (hand >= clock.size()) hand = 0;
+            auto& k = clock[hand++];
+            if (recency[k] == Recency::Referenced) {
+                recency[k] = Recency::Admitted;
+                continue;
+            }
+            if (idle(k)) return &k;
+        }
+        return nullptr;
+    }
+    Read hit(uint32_t k) {
+        if (hot[k]) {
+            ++counters.pinnedHits;
+            if (recency[k] == Recency::Admitted || recency[k] == Recency::Referenced) {
+                recency[k] = Recency::Referenced;
+                ++counters.dynamicHits;
+            }
+        }
+        return hot[k];
+    }
+
+    uint32_t key(uint32_t layer, uint32_t expert) const {
+        (void)files.expertOffset(layer, expert);
+        return layer*h.experts+expert;
+    }
+    Read joinable(uint32_t key) {
+        auto read = active[key].lock();
+        if (!read || !read->failed()) return read;
+        active[key].reset();
+        counters.discarded += speculative.erase(key);
+        return {};
+    }
+    void issueRing(uint32_t key, const Read& read, bool prediction) {
+        auto off = h.headerBytes+uint64_t(key)*h.recordStride;
+        workers.submit([this, read, off](int fd) { readExpert(fd, read, off, meter); },
+                       prediction ? read.get() : nullptr);
+        active[key] = read;
+        if (!prediction) consider(read, key);
+        ++counters.reads;
+    }
+    // A warm-up has no entry in active. Only a successfully completed task
+    // hands the transfer to the pool, with no lingering worker reference.
+    std::future<Read> warm(uint32_t key) {
+        auto off = h.headerBytes+uint64_t(key)*h.recordStride;
+        auto buffer = metal.resident(h.recordStride);
+        auto job = std::make_shared<std::packaged_task<Read(int)>>([buffer, off](int fd) {
+            preadAll(fd, buffer.contents(), buffer.size(), off);
+            auto read = std::make_shared<Transfer>();
+            read->buffer = buffer;
+            read->bytes = buffer.size();
+            read->hot = true;
+            read->fence = std::make_shared<Fence>();
+            read->publish();
+            return read;
+        });
+        auto result = job->get_future();
+        workers.submit([job](int fd) { (*job)(fd); });
+        ++counters.reads;
+        return result;
+    }
+    void discard() {
+        for (auto& [key, r] : speculative) {
+            r->cancelled = true;
+            active[key].reset();
+            ++counters.discarded;
+        }
+        speculative.clear();
+    }
+    PoolBudget budget() const {
+        uint64_t free = options.ramCapBytes;
+        // Standalone I/O callers reserve the full file until a loader owns
+        // the slabs. A live loader already accounts for its packed row cache.
+        auto live = files.liveCoreBytes();
+        auto core = files.header(Role::Core).fileBytes;
+        if (live) core = std::min(live,core);
+        auto extra = subtract(live,core);
+        for (auto cost : {core, h.headerBytes,
+                          files.header(Role::Ple).headerBytes, options.otherBytes, options.extraBytes, options.tileBytes,
+                          std::max(extra, options.slabSlack), options.guardBytes,
+                          uint64_t(options.slots)*h.recordStride})
+            free = subtract(free, cost);
+        const auto decode = std::min(h.recordCount, free/h.recordStride);
+        const auto tileSlots = options.tileBytes/h.recordStride + (options.tileBytes%h.recordStride != 0);
+        return {decode, subtract(decode, tileSlots)};
+    }
+    void resize(Phase phase, std::size_t maximum, const std::function<bool()>& interrupt);
+};
+
+ExpertStreamer::ExpertStreamer(const ModelFiles& f, const MetalContext& m, IoOptions opt)
+    : impl_(std::make_unique<Impl>(f, m, opt)) {}
+ExpertStreamer::~ExpertStreamer() = default;
+ReadTicket ExpertStreamer::tryPinned(uint32_t layer, uint32_t expert) {
+    auto& p = *impl_;
+    std::lock_guard lock(p.lock);
+    p.retire();
+    return ReadTicket(p.hit(p.key(layer,expert)));
+}
+ReadTicket ExpertStreamer::request(uint32_t layer, uint32_t expert) {
+    auto& p = *impl_;
+    const auto key = p.key(layer, expert);
+    for (;;) {
+        std::unique_lock lock(p.lock);
+        auto epoch = p.ring.released->load();
+        p.retire();
+        if (auto hot = p.hit(key)) return ReadTicket(std::move(hot));
+        if (auto active = p.joinable(key)) {
+            ++p.counters.joined;
+            ReadTicket ticket(active);
+            if (p.speculative.erase(key)) {
+                p.consider(active, key);
+                p.workers.promote(active.get());
+                ++p.counters.useful;
+                p.counters.onTime += ticket.ready();
+            }
+            return ticket;
+        }
+        if (auto slot = p.ring.acquire()) {
+            try {
+                p.issueRing(key, slot, false);
+            } catch (...) {
+                // A rejected demand job has no worker to signal its event.
+                // Publish the same failed ticket as a failed pread.
+                slot->publish(std::current_exception());
+            }
+            return ReadTicket(std::move(slot));
+        }
+        p.discard();
+        lock.unlock();
+        p.ring.released->wait(epoch);
+    }
+}
+
+std::size_t ExpertStreamer::prefetchNext(uint32_t layer, std::span<const uint32_t> prediction) {
+    auto& p = *impl_;
+    std::lock_guard lock(p.lock);
+    if (!p.allowPrediction || layer >= p.h.recordCount/p.h.experts-2) return 0;
+    p.retire();
+    if (!p.speculative.empty() && p.speculative.begin()->first/p.h.experts != layer+1) p.discard();
+    std::size_t issued = 0;
+    const auto cap = std::min({8u, std::max(4u, p.options.ioSplit*2), p.options.slots-1});
+    for (auto expert : prediction) {
+        if (p.speculative.size() >= cap) break;
+        auto key = p.key(layer+1, expert);
+        if (p.hot[key] || p.joinable(key)) continue;
+        auto read = p.ring.acquire();
+        if (!read) break;
+        p.issueRing(key, read, true);
+        p.speculative.emplace(key, read);
+        ++p.counters.speculative;
+        ++issued;
+    }
+    return issued;
+}
+std::size_t ExpertStreamer::predictNext(uint32_t layer, std::span<const float> mixed,
+                                        const ResidentCoreLoader& core) {
+    const auto& h = impl_->h;
+    if (layer >= h.recordCount/h.experts-2) return 0;
+    check(mixed.size() == h.hidden && core.files_.header(Role::Core).generation == h.generation,
+          "forecast input or core mismatch");
+    const auto key = "model.language_model.layers."+std::to_string(layer+1)+".mlp.gate.weight";
+    auto codec = core.files_.find(key).codec();
+    std::vector<float> scores(h.experts);
+    for (const auto& s : core.tensor(key)) {
+        auto data = static_cast<const std::byte*>(s.buffer.contents())+s.offset;
+        auto width = codec == Codec::BF16 ? 2u : 4u;
+        for (std::size_t i = 0; i < s.length/width; ++i) {
+            float w = codec == Codec::BF16
+                ? std::bit_cast<float>(uint32_t(reinterpret_cast<const uint16_t*>(data)[i]) << 16)
+                : reinterpret_cast<const float*>(data)[i];
+            scores[s.firstRow+i/h.hidden] += w*mixed[i%h.hidden];
+        }
+    }
+    for (float x : scores) check(std::isfinite(x), "nonfinite forecast");
+    std::vector<uint32_t> order(h.experts);
+    std::iota(order.begin(), order.end(), 0);
+    // Softmax preserves logit order. Resolve ties by expert ID.
+    std::partial_sort(order.begin(), order.begin()+h.topK, order.end(), [&](auto a, auto b) {
+        return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+    });
+    return prefetchNext(layer, std::span<const uint32_t>(order).first(h.topK));
+}
+void ExpertStreamer::discardPrefetch() {
+    std::lock_guard lock(impl_->lock);
+    impl_->discard();
+}
+PoolBudget ExpertStreamer::budget() const {
+    std::lock_guard lock(impl_->lock);
+    return impl_->budget();
+}
+void ExpertStreamer::setRanking(std::span<const HotExpert> ranks) {
+    auto& p=*impl_;
+    std::lock_guard lock(p.lock);
+    check(!p.capacity() && ranks.size()==p.h.recordCount,"invalid hot ranking size or live pool");
+    std::vector<uint32_t> order;
+    std::vector<bool> seen(ranks.size());
+    for (auto r:ranks) {
+        auto k=p.key(r.layer,r.expert);
+        check(!seen[k],"duplicate hot ranking key");
+        seen[k]=true;
+        order.push_back(k);
+    }
+    p.order=std::move(order);
+    p.prioritizeDraft();
+}
+void ExpertStreamer::setPendingBytes(uint64_t bytes) {
+    std::lock_guard lock(impl_->lock);
+    impl_->options.pendingBytes = bytes;
+}
+void ExpertStreamer::setExtraBytes(uint64_t bytes) {
+    std::lock_guard lock(impl_->lock);
+    impl_->options.extraBytes = bytes;
+}
+unsigned ExpertStreamer::slotCount() const { return impl_->options.slots; }
+std::vector<ReadTicket> ExpertStreamer::pinnedLayer(uint32_t layer) const {
+    auto& p = *impl_;
+    std::lock_guard lock(p.lock);
+    p.retire();
+    std::vector<ReadTicket> result;
+    for (unsigned i = 0; i < p.h.experts; ++i) {
+        const auto& hot = p.hot[p.key(layer,i)];
+        if (!hot) return {};
+        result.push_back(ReadTicket(hot));
+    }
+    for (unsigned i = 0; i < p.h.experts; ++i) {
+        auto& state = p.recency[layer*p.h.experts+i];
+        if (state == Impl::Recency::Admitted) state = Impl::Recency::Referenced;
+    }
+    return result;
+}
+
+std::size_t ExpertStreamer::hotCount() const {
+    std::lock_guard lock(impl_->lock);
+    return impl_->capacity();
+}
+IoStats ExpertStreamer::stats() const {
+    std::lock_guard lock(impl_->lock);
+    auto& meter=impl_->meter;
+    std::lock_guard hold(meter.lock);
+    auto copy=impl_->counters;
+    copy.readBytes=meter.bytes;
+    copy.busyNs=meter.ns+(meter.active ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-meter.start : 0);
+    return copy;
+}
+
+std::size_t ExpertStreamer::resize(Phase phase, std::size_t maximum,
+                                   const std::function<bool()>& interrupt) {
+    auto& p = *impl_;
+    std::lock_guard lock(p.lock);
+    p.resize(phase, maximum, interrupt);
+    return p.capacity();
+}
+
+void ExpertStreamer::Impl::resize(Phase phase, std::size_t maximum,
+                                  const std::function<bool()>& interrupt) {
+    struct Restore {
+        Impl& p;
+        bool prediction;
+        ~Restore() {
+            // Inspect the actual prefix. A rejected shrink can leave the
+            // previous target-only pool (and its caller-held entries) intact.
+            if (p.options.pinDraft && !p.pinned.empty() && p.pinned.size() < p.h.experts &&
+                p.pinned.front() >= p.h.recordCount-p.h.experts) {
+                for (auto k : p.pinned) p.hot[k].reset();
+                p.pinned.clear();
+            }
+            p.allowPrediction = prediction;
+        }
+    } restore{*this, allowPrediction};
+    allowPrediction = false;
+    discard();
+    const auto limits = budget();
+    auto target = std::min(maximum, phase == Phase::Decode ? limits.decode : limits.prefill);
+    const auto limit = static_cast<int64_t>(capacity()) + headroomSlots(options, h.recordStride);
+    target = std::min<std::size_t>(target, std::max<int64_t>(0, limit));
+    // If a draft layer cannot fit, use the budget for targets only.
+    auto skip = options.pinDraft && target < h.experts ? h.experts : 0;
+    size_t ranked = target;
+    if (target >= 512 && !options.noCache) {
+        const size_t draft = options.pinDraft ? h.experts : 0;
+        ranked = draft+(target-draft)*7/10;
+        if (target <= capacity()) ranked = std::max(ranked, std::min(target, pinned.size()));
+    }
+    auto keep = std::min(ranked, pinned.size());
+    if (keep && pinned.front() != order[skip]) keep = 0;
+    for (auto i = keep; i < pinned.size(); ++i)
+        check(idle(pinned[i]), "hot slot in use at phase boundary");
+    for (auto i = target-ranked; i < clock.size(); ++i)
+        check(idle(clock[i]), "hot slot in use at phase boundary");
+    vacant.resize(std::min<size_t>(vacant.size(), subtract(target-ranked, clock.size())));
+    while (clock.size() > target-ranked) {
+        auto k = clock.back();
+        hot[k].reset();
+        recency[k] = Recency::Cold;
+        clock.pop_back();
+    }
+    if (target == ranked) {
+        hand = 0;
+        std::fill(recency.begin(), recency.end(), Recency::Cold);
+    }
+    while (pinned.size() > keep) {
+        hot[pinned.back()].reset();
+        pinned.pop_back();
+    }
+    while (pinned.size() < ranked) {
+        if (interrupt && interrupt()) break;
+        auto next = order[skip+pinned.size()];
+        if (hot[next]) {
+            auto it = std::find(clock.begin(), clock.end(), next);
+            *it = clock.back();
+            clock.pop_back();
+            recency[next] = Recency::Cold;
+            pinned.push_back(next);
+            continue;
+        }
+        const auto available = headroomSlots(options, h.recordStride);
+        if (available <= 0) break;
+        auto count = std::min<std::size_t>({ranked-pinned.size(), options.ioSplit, std::size_t(available)});
+        for (size_t i = 1; i < count; ++i)
+            if (hot[order[skip+pinned.size()+i]]) count = i;
+        // Fixed storage makes recording an issued job nonthrowing. Drain all
+        // remaining jobs on allocation, submission or pread failure.
+        struct Batch {
+            std::array<std::future<Read>, maxWorkers> jobs;
+            ~Batch() {
+                for (auto& job : jobs)
+                    if (job.valid()) job.wait();
+            }
+        } batch;
+        std::array<Read, maxWorkers> ready;
+        for (std::size_t i = 0; i < count; ++i)
+            batch.jobs[i] = warm(order[skip+pinned.size()+i]);
+        for (std::size_t i = 0; i < count; ++i)
+            ready[i] = batch.jobs[i].get();
+        // Install only a complete batch. A staging ticket for the same
+        // immutable key remains independent and valid through its last use.
+        for (std::size_t i = 0; i < count; ++i) {
+            auto k = order[skip+pinned.size()];
+            hot[k] = std::move(ready[i]);
+            pinned.push_back(k);
+        }
+    }
+    while (pinned.size() == ranked && capacity() < target) {
+        if (interrupt && interrupt()) break;
+        const auto available = headroomSlots(options, h.recordStride);
+        if (available <= 0) break;
+        auto count = std::min<size_t>({target-capacity(), options.ioSplit, size_t(available)});
+        for (size_t i = 0; i < count; ++i) vacant.push_back(metal.staging(h.recordStride));
+    }
+    restore.prediction = phase == Phase::Decode;
+}
+
+namespace {
+struct PleCache {
+    static constexpr unsigned ways = 64, sets = 4096/ways;
+    std::array<std::array<uint32_t, ways>, sets> tags;
+    std::array<unsigned, sets> next{};
+    uint32_t stride;
+    std::vector<std::byte> data;
+
+    explicit PleCache(uint32_t stride) : stride(stride), data(sets*ways*stride) {
+        for (auto& set : tags) set.fill(UINT32_MAX);
+    }
+    const std::byte* find(uint32_t row) const {
+        const auto& set = tags[row%sets];
+        auto it = std::find(set.begin(), set.end(), row);
+        if (it == set.end()) return nullptr;
+        return data.data()+((row%sets)*ways+(it-set.begin()))*stride;
+    }
+    void insert(uint32_t row, const std::byte* bytes) {
+        if (find(row)) return;
+        auto set = row%sets, way = next[set];
+        next[set] = (way+1)%ways;
+        tags[set][way] = row;
+        std::memcpy(data.data()+(set*ways+way)*stride, bytes, stride);
+    }
+};
+struct PleMiss {
+    uint32_t row;
+    std::byte* out;
+};
+} // namespace
+
+struct PleStreamer::Impl {
+    Header h;
+    uint32_t eos, slots;
+    std::array<uint64_t, 3> multipliers;
+    PleRows sizes, offsets;
+    std::mutex ringLock, cacheLock;
+    Ring ring;
+    std::unique_ptr<PleCache> cache;
+    PleStats stats{};
+    Workers workers;
+
+    Impl(const ModelFiles& files, const MetalContext& metal, unsigned split, unsigned count, bool noCache)
+        : h(files.header(Role::Ple)), eos(h.vocab == 512 ? 510 : 248044), slots(count),
+          ring(metal, count, 16*h.recordStride, true),
+          cache(noCache ? nullptr : std::make_unique<PleCache>(h.recordStride)),
+          workers(files, Role::Ple, split, noCache) {
+        Fd fd(files.openReader(Role::Core));
+        auto load = [&](auto& arr, std::string suffix) {
+            auto& entry = files.find("model.language_model.layers.1.ple.ple_embedding."+suffix);
+            check(entry.length == sizeof arr, "hash constant size");
+            preadAll(fd.value, arr.data(), entry.length, entry.offset);
+        };
+        load(multipliers, "layer_multipliers");
+        load(sizes, "ngram_heads_vocab_sizes");
+        load(offsets, "ngram_heads_offsets");
+        for (auto m : multipliers) check(m && m <= INT64_MAX/h.vocab, "invalid hash multiplier");
+        uint64_t end = 0;
+        for (unsigned i = 0; i < 16; ++i) {
+            check(sizes[i] && offsets[i] == end && sizes[i] <= h.recordCount-end, "invalid hash range");
+            end += sizes[i];
+        }
+        check(end == (h.vocab == 512 ? 4806 : 160003086), "invalid PLE extent");
+    }
+
+    void fetch(int fd, std::vector<PleMiss>& misses, std::span<const Read> pending) {
+        std::exception_ptr error;
+        uint64_t bytes = 0;
+        const auto stride = h.recordStride;
+        try {
+            if (cache) std::sort(misses.begin(), misses.end(),
+                                 [](auto a, auto b) { return a.row < b.row; });
+            for (size_t i = 0; i < misses.size(); ++i) {
+                auto [row, out] = misses[i];
+                auto offset = h.headerBytes+uint64_t(row)*stride;
+                if (!cache) {
+                    std::array<std::byte, 256> window;
+                    auto length = std::min<uint64_t>(window.size(), h.fileBytes-(offset & ~127ull));
+                    preadAll(fd, window.data(), length, offset & ~127ull);
+                    std::memcpy(out, window.data()+(offset&127), stride);
+                    bytes += length;
+                } else if (i && row == misses[i-1].row) {
+                    std::memcpy(out, misses[i-1].out, stride);
+                } else {
+                    preadAll(fd, out, stride, offset);
+                    bytes += stride;
+                }
+            }
+        } catch (...) {
+            error = std::current_exception();
+        }
+        {
+            std::lock_guard hold(cacheLock);
+            stats.diskBytes += bytes;
+            if (cache && !error)
+                for (auto [row, out] : misses) cache->insert(row, out);
+        }
+        for (const auto& read : pending) read->publish(error);
+    }
+};
+
+PleStreamer::PleStreamer(const ModelFiles& f, const MetalContext& m, unsigned split, unsigned slots, bool noCache)
+    : impl_(std::make_unique<Impl>(f, m, split, slots, noCache)) {}
+unsigned PleStreamer::slotCount() const { return impl_->slots; }
+PleStreamer::~PleStreamer() = default;
+
+PleRows PleStreamer::rows(uint32_t token, uint32_t previous, uint32_t older) const {
+    const auto& p = *impl_;
+    check(std::max({token, previous, older}) < p.h.vocab, "token outside vocabulary");
+    if (previous == p.eos) older = p.eos;
+    auto b = (token*p.multipliers[0]) ^ (previous*p.multipliers[1]);
+    auto g = b ^ (older*p.multipliers[2]);
+    PleRows result{};
+    for (unsigned i = 0; i < 16; ++i)
+        result[i] = p.offsets[i]+(i < 8 ? b : g)%p.sizes[i];
+    return result;
+}
+ReadTicket PleStreamer::tokenEntry(uint32_t token, uint32_t previous, uint32_t older) {
+    return gather(rows(token, previous, older));
+}
+ReadTicket PleStreamer::gather(const PleRows& rows) {
+    ReadTicket ticket;
+    lookup({&rows, 1}, {&ticket, 1});
+    return ticket;
+}
+PleStats PleStreamer::pleStats() const {
+    std::lock_guard hold(impl_->cacheLock);
+    return impl_->stats;
+}
+void PleStreamer::lookup(std::span<const PleRows> rows, std::span<ReadTicket> out) {
+    auto& p = *impl_;
+    check(rows.size() == out.size() && rows.size() <= p.slots, "PLE batch exceeds slot count");
+    for (const auto& ids : rows)
+        for (auto row : ids) check(row < p.h.recordCount, "PLE row out of range");
+    std::fill(out.begin(), out.end(), ReadTicket{});
+    {
+        std::lock_guard hold(p.ringLock);
+        for (auto& t : out) {
+            for (;;) {
+                auto epoch = p.ring.released->load();
+                if (auto read = p.ring.acquire()) {
+                    t = ReadTicket(std::move(read));
+                    break;
+                }
+                p.ring.released->wait(epoch);
+            }
+        }
+    }
+    std::vector<PleMiss> misses;
+    std::vector<Read> pending;
+    {
+        std::lock_guard hold(p.cacheLock);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            auto& read = out[i].transfer_;
+            auto dst = static_cast<std::byte*>(read->buffer.contents())+read->offset;
+            auto before = misses.size();
+            for (uint32_t row : rows[i]) {
+                auto hit = p.cache ? p.cache->find(row) : nullptr;
+                if (hit) std::memcpy(dst, hit, p.h.recordStride);
+                else {
+                    if (misses.empty()) {
+                        misses.reserve(rows.size()*16);
+                        pending.reserve(rows.size());
+                    }
+                    misses.push_back({row, dst});
+                }
+                dst += p.h.recordStride;
+            }
+            if (before == misses.size()) read->publish();
+            else pending.push_back(read);
+        }
+        p.stats.hits += rows.size()*16-misses.size();
+        p.stats.misses += misses.size();
+    }
+    if (misses.empty()) return;
+    try {
+        p.workers.submit([&p, misses=std::move(misses), pending=std::move(pending)](int fd) mutable {
+            p.fetch(fd, misses, pending);
+        });
+    } catch (...) {
+        for (auto& t : out)
+            if (!t.ready()) t.transfer_->publish(std::current_exception());
+    }
+}
+} // namespace q4ios

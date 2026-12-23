@@ -1,0 +1,6 @@
+Write a Python function to merge two sorted linked lists and explain its time complexity.
+Summarize how tides work in three sentences for a middle-school class.
+你好！请介绍三个适合在家里做的物理实验，并说明其中的原理。
+Translate this sentence into French, Japanese and Chinese. The morning train leaves at eight.
+Compute the area of a triangle with sides 13, 14 and 15. Check the result.
+Explain why a concurrent queue needs synchronization when multiple workers write to one file.

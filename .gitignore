@@ -1,0 +1,9 @@
+build/
+weights/
+*.q4moe
+.DS_Store
+__pycache__/
+*.pyc
+DerivedData/
+xcuserdata/
+*.xcuserstate
