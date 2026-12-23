@@ -4,7 +4,7 @@
 
 **Native Apple Metal LLM & Multimodal Inference Engine and SwiftUI App for iPhone**
 
-Run 35B-class sparse Mixture-of-Experts models fully offline on iOS within a 6 GiB memory budget — with zero third-party runtime dependencies.
+Run 35B-class sparse Mixture-of-Experts models fully offline on iPhone within a 6 GiB memory budget — with zero third-party runtime dependencies.
 
 [![Platform](https://img.shields.io/badge/platform-iOS%2018%2B%20%7C%20macOS-000000?logo=apple&logoColor=white)](#prerequisites)
 [![GPU](https://img.shields.io/badge/GPU-Apple%20Metal-555555?logo=apple&logoColor=white)](#key-features)
@@ -12,7 +12,7 @@ Run 35B-class sparse Mixture-of-Experts models fully offline on iOS within a 6 G
 [![Context](https://img.shields.io/badge/context-up%20to%20128K-4F46E5)](#key-features)
 [![License](https://img.shields.io/badge/license-MIT-10B981)](LICENSE)
 
-[Key Features](#key-features) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [iOS App](#ios-app) · [CLI Usage](#cli-usage) · [Repository Structure](#repository-structure)
+[Key Features](#key-features) · [iPhone Benchmarks](#iphone-benchmarks) · [Weight Conversion](#weight-conversion-from-official-qwen-bf16) · [Quick Start](#quick-start) · [iOS App](#ios-app) · [CLI Usage](#cli-usage) · [Repository Structure](#repository-structure)
 
 </div>
 
@@ -20,12 +20,10 @@ Run 35B-class sparse Mixture-of-Experts models fully offline on iOS within a 6 G
 
 ## Highlights
 
-- **24.87 tok/s median (27.68 tok/s peak)** measured decode throughput on physical **iPhone 18 Pro** within a **6.00 GiB** iOS per-process memory ceiling.
-- **60.52 tok/s median** decode throughput on **Apple M4 Pro** under the strict 6,000 MB iPhone memory-cap profile.
-- **Zero external dependencies** — built purely on Apple system frameworks (`Metal`, `Foundation`, `SwiftUI`, `UIKit`, `ImageIO`, `CoreGraphics`).
+- **24.87 tok/s median (27.68 tok/s peak)** measured decode throughput and **39.79 tok/s median (40.89 tok/s peak)** prefill on a physical **iPhone 18 Pro** within a **6.00 GiB** iOS per-process memory ceiling.
+- **Direct conversion from official Qwen BF16 weights** — no pre-packed weights are redistributed; convert directly from the official `Qwen/Qwen4-35B-A3B` BF16 checkpoint (locally or via resumable streaming) using the included [`tools/pack_q4moe.py`](tools/pack_q4moe.py) script.
+- **Zero external runtime dependencies** — built purely on Apple system frameworks (`Metal`, `Foundation`, `SwiftUI`, `UIKit`, `ImageIO`, `CoreGraphics`).
 - **Flagship offline iOS app** featuring streaming Markdown chat, multimodal image input, configurable reasoning effort, live hardware telemetry, and full conversation management.
-
-> **Note:** Model weights are **not** included in this repository. Bring your own compatible packed model files (`*.q4moe` + `tokenizer.json`) to run inference.
 
 ---
 
@@ -39,15 +37,15 @@ Run 35B-class sparse Mixture-of-Experts models fully offline on iOS within a 6 G
 | **Multimodal Vision** | Attach photos from Camera or Photo Library directly in chat; on-demand visual encoding releases memory immediately after processing. |
 | **Configurable Reasoning** | Built-in thinking effort controls (`Off`, `Low`, `High`, `XHigh`) with live collapsible thought traces and optional thinking-loop safeguards. |
 | **SwiftUI iOS App** | Three-tab interface (**Chat**, **Telemetry**, **Models**) with search, pinning, branching, edit & resend, regeneration, code-block copy, and Markdown export. |
-| **macOS CLI** | Standalone `q4ios-cli` executable for local prompting, image queries, hot-expert calibration, and reproducible JSON telemetry benchmarks. |
+| **Official BF16 Converter** | Included [`tools/pack_q4moe.py`](tools/pack_q4moe.py) converts official `Qwen/Qwen4-35B-A3B` BF16 safetensors directly into iPhone-ready `.q4moe` packs with SHA-256 verification. |
 
 ---
 
-## Benchmarks
+## iPhone Benchmarks
 
 ### On-Device Throughput — iPhone 18 Pro
 
-Measured on a physical **iPhone 18 Pro** (`iPhone19,2`, iOS 27.0, 256 GB) with the `com.apple.developer.kernel.increased-memory-limit` entitlement (**6.00 GiB** observed per-process ceiling), running a 35B-A3B quantized pack across three consecutive `standard-warm-v1` runs:
+Measured on a physical **iPhone 18 Pro** (`iPhone19,2`, iOS 27.0, 256 GB) signed with the `com.apple.developer.kernel.increased-memory-limit` entitlement (**6.00 GiB** observed per-process Jetsam ceiling), running the 35.22 GB pack converted from official `Qwen/Qwen4-35B-A3B` BF16 weights across three consecutive `standard-warm-v1` runs:
 
 | Metric | Run 1 | Run 2 | Run 3 | Median |
 | :--- | :---: | :---: | :---: | :---: |
@@ -59,18 +57,9 @@ Measured on a physical **iPhone 18 Pro** (`iPhone19,2`, iOS 27.0, 256 GB) with t
 | **Min / End OS Headroom** | 342 / 380 MB | 377 / 380 MB | 378 / 380 MB | **377 / 380 MB** |
 | **Thermal State** | Nominal | Nominal | Nominal | **Nominal** |
 
-### Apple Silicon Host Throughput (iPhone Memory-Cap Profile)
+### End-to-End Capability Benchmarks (iPhone Pack)
 
-Measured on **Apple M4 Pro** (macOS) enforcing the iPhone memory-cap profile (**6,000 MB** process cap, 512 MB guard, 5-pair median across reasoning, code, and structured JSON prompts):
-
-| Decode Mode | Median Decode | Peak Decode | Hot-Expert Hit Rate | Peak Footprint |
-| :--- | :---: | :---: | :---: | :---: |
-| **Standard (`MTP=0`)** | **44.76 tok/s** | 45.00 tok/s | 80.83% | 5,151 MB |
-| **Speculative (`MTP=1`)** | **60.52 tok/s** | 60.63 tok/s | 73.44% | 5,152 MB |
-
-### End-to-End Capability Benchmarks
-
-Evaluated with greedy decoding using the on-device quantized pack under the iPhone profile (`--iphone18pro-profile --mtp 2 --greedy`):
+Evaluated with greedy decoding on the iPhone quantized pack under the iPhone 18 Pro profile (`--iphone18pro-profile --mtp 2 --greedy`):
 
 | Benchmark | Thinking Effort | Context | Score |
 | :--- | :---: | :---: | :---: |
@@ -81,15 +70,72 @@ Evaluated with greedy decoding using the on-device quantized pack under the iPho
 
 ---
 
+## Weight Conversion (from Official Qwen BF16)
+
+> **Note:** Model weights are **not** distributed in this repository. All on-device model files are converted directly from the official **`Qwen/Qwen4-35B-A3B` BF16** safetensors checkpoint using [`tools/pack_q4moe.py`](tools/pack_q4moe.py).
+
+### Conversion Requirements
+
+- Python 3.9+ with `numpy` (`pip install numpy`) and Apple Clang (`clang++`)
+- `curl` 7.84+ (for streaming downloads from Hugging Face / ModelScope)
+- Disk space: **~35.25 GB** free for local BF16 conversion, or **~39.26 GB** free for streaming conversion
+
+### Option 1: Convert from a Local Official Qwen BF16 Checkpoint (Recommended)
+
+Point the converter to a complete local download of the official `Qwen/Qwen4-35B-A3B` BF16 checkpoint (`config.json`, `model.safetensors.index.json`, all 33 safetensors shards, and `tokenizer.json`). Source access is strictly read-only and supports resuming if interrupted:
+
+```bash
+python3 tools/pack_q4moe.py \
+  --from-local /path/to/Qwen4-35B-A3B-BF16 \
+  --out weights/qwen4-35b-a3b-ios
+```
+
+### Option 2: Stream & Convert Directly from Official Hugging Face / ModelScope
+
+Streams the official 33 BF16 shards with resumable HTTP Range requests and SHA-256 verification against [`tools/qwen4_shards.sha256`](tools/qwen4_shards.sha256) without needing to store the full 113.65 GB checkpoint on disk:
+
+```bash
+# Bootstrap pinned metadata headers (first run only)
+python3 tools/fetch_refs.py
+
+# Stream and convert official Qwen/Qwen4-35B-A3B BF16 weights
+python3 tools/pack_q4moe.py \
+  --from-hf Qwen/Qwen4-35B-A3B \
+  --streaming-shards --jobs 8 \
+  --out weights/qwen4-35b-a3b-ios
+```
+
+### Optional: Convert the Visual Encoder Sidecar (for Multimodal Image Input)
+
+```bash
+python3 tools/pack_q4moe.py \
+  --from-local /path/to/Qwen4-35B-A3B-BF16 \
+  --visual-only \
+  --match-core weights/qwen4-35b-a3b-ios/resident_core.q4moe \
+  --out weights/qwen4-35b-a3b-ios
+```
+
+### Generated Output Files
+
+| File under `weights/qwen4-35b-a3b-ios/` | Default Size | Description |
+| :--- | ---: | :--- |
+| `resident_core.q4moe` | ~1.86 GB | Core layers & attention weights |
+| `routed_experts.q4moe` | ~10.32 GB | Routed MoE expert weights |
+| `ple_layer2.q4moe` | ~23.04 GB | Positional lookup embedding table |
+| `tokenizer.json` | ~13 MB | Official tokenizer |
+| `visual_encoder.q4moe` *(optional)* | ~0.25 GB | Vision encoder for image attachments |
+
+---
+
 ## Quick Start
 
 ### Prerequisites
 
 - **Apple Silicon Mac** with Xcode 16+ (including the iOS SDK and Metal toolchain)
-- **iPhone** running **iOS 18.0 or later** (for on-device deployment; Developer Mode enabled)
+- **iPhone** running **iOS 18.0 or later** with Developer Mode enabled and **>36 GB** free storage
 - Apple Developer account (both Personal Team and paid Apple Developer Program teams are supported)
 
-### 1. Clone & Build the macOS CLI
+### 1. Clone & Build
 
 ```bash
 git clone https://github.com/zhachar14h-cell/ios-infer.git
@@ -102,56 +148,34 @@ make cli
 make metal-check ios-check
 ```
 
-### 2. Build & Install the iOS App
+### 2. One-Command Convert, Build, Install & Deploy to iPhone
 
-#### Option A: One-command deployment script
-
-Connect an unlocked iPhone via USB, trust the Mac, and run:
+Connect an unlocked iPhone over USB 3.2, trust the Mac, and run:
 
 ```bash
 export TEAM_ID=YOUR_APPLE_TEAM_ID
 export BUNDLE_ID=com.yourname.ios-infer
 
-# Build, sign, and install the Release app
-ios/deploy_to_iphone.sh --build --install
+# From a local official Qwen BF16 checkpoint:
+ios/deploy_to_iphone.sh \
+  --from-local /path/to/Qwen4-35B-A3B-BF16 \
+  --calibrate --build --install --push-weights
+
+# Or stream directly from official HF/ModelScope and run every stage:
+ios/deploy_to_iphone.sh --all
 ```
 
 > On first install with a Personal Team certificate, open **Settings → General → VPN & Device Management** on your iPhone and trust your developer profile.
 
-#### Option B: Open directly in Xcode
+You can also open `ios/Qwen4iOS.xcodeproj` directly in Xcode, choose your **Development Team** and unique **Bundle Identifier**, press **Run (`⌘R`)**, and push already-converted weights via:
 
 ```bash
-# Regenerate the Xcode project (optional — already included)
-make xcodeproj
-
-open ios/Qwen4iOS.xcodeproj
-```
-
-Select your **Development Team** under *Signing & Capabilities*, choose a unique **Bundle Identifier**, select your connected iPhone, and press **Run (`⌘R`)**.
-
-### 3. Transfer Model Files to iPhone
-
-Place your compatible model pack in a local directory containing:
-
-```text
-<model-dir>/
-├── resident_core.q4moe
-├── routed_experts.q4moe
-├── ple_layer2.q4moe
-├── tokenizer.json
-├── visual_encoder.q4moe        # Optional: enables image understanding
-└── hot-<GENERATION-UUID>.tsv   # Optional: calibrated hot-expert ranking
-```
-
-Push the model directory into the app container over USB:
-
-```bash
-WEIGHTS_DIR=/path/to/your-model-dir \
+WEIGHTS_DIR=weights/qwen4-35b-a3b-ios \
 BUNDLE_ID=com.yourname.ios-infer \
 ios/deploy_to_iphone.sh --push-weights
 ```
 
-You can also transfer files manually via Finder / Files app into `On My iPhone → Qwen4 → qwen4-35b-a3b-ios/`. Then open the app, go to **Models → Refresh**, verify the generation UUIDs match, and tap **Load model**.
+Then open the app on iPhone, go to **Models → Refresh**, verify the generation UUIDs match, and tap **Load model**.
 
 ---
 
@@ -180,7 +204,7 @@ The SwiftUI app is organized into three tabs:
 ```bash
 # Text generation
 ./build/q4ios-cli \
-  --model /path/to/model \
+  --model weights/qwen4-35b-a3b-ios \
   --prompt "Explain Apple Metal unified memory in three sentences." \
   --iphone18pro-profile \
   --effort low \
@@ -188,29 +212,20 @@ The SwiftUI app is organized into three tabs:
 
 # Multimodal image prompt
 ./build/q4ios-cli \
-  --model /path/to/model \
+  --model weights/qwen4-35b-a3b-ios \
   --image /path/to/photo.jpg \
   --prompt "Describe what you see in this image." \
   --effort off
 
-# Run built-in benchmark and save JSON telemetry
-./build/q4ios-cli \
-  --model /path/to/model \
-  --benchmark \
-  --iphone18pro-profile \
-  --mtp 1 \
-  --max-tokens 128 \
-  --json-telemetry build/bench.json
-
 # Calibrate hot-expert ranking from a prompt corpus (one prompt per line)
 ./build/q4ios-cli \
-  --model /path/to/model \
+  --model weights/qwen4-35b-a3b-ios \
   --iphone18pro-profile \
   --calibrate-hot ios/calibration_prompts.txt \
   --hot-out build/hot.tsv
 ```
 
-Run `./build/q4ios-cli --help` for the full list of sampling, context, speculative decoding, and memory flags.
+Run `./build/q4ios-cli --help` for all sampling, context, speculative decoding, and memory flags.
 
 ---
 
@@ -243,17 +258,24 @@ ios-infer/
 │       ├── qwen4_kernels.metal     # Core LLM Metal compute kernels
 │       ├── qwen4_kernels_mpp.metal # Metal 4 tensor-op kernels (runtime-compiled)
 │       └── qwen4_vision.metal      # Vision encoder Metal compute kernels
-└── ios/                            # Native SwiftUI iOS application
-    ├── Qwen4iOS.xcodeproj/         # Ready-to-open Xcode project & shared scheme
-    ├── Qwen4iOSApp/
-    │   ├── Qwen4iOSApp.swift       # SwiftUI Chat, Telemetry, and Models UI
-    │   ├── ConversationStore.swift # Atomic on-device chat & attachment persistence
-    │   ├── EngineBridge.h/.mm      # Objective-C++ bridge with lifecycle & Jetsam guards
-    │   ├── Info.plist              # App metadata & file-sharing configuration
-    │   └── Qwen4iOS.entitlements   # Increased Memory Limit entitlement
-    ├── generate_xcodeproj.py       # Stdlib-only Xcode project generator
-    ├── deploy_to_iphone.sh         # USB build, sign, install, and weight-transfer helper
-    └── calibration_prompts.txt     # Sample multilingual calibration prompts
+├── ios/                            # Native SwiftUI iOS application
+│   ├── Qwen4iOS.xcodeproj/         # Ready-to-open Xcode project & shared scheme
+│   ├── Qwen4iOSApp/
+│   │   ├── Qwen4iOSApp.swift       # SwiftUI Chat, Telemetry, and Models UI
+│   │   ├── ConversationStore.swift # Atomic on-device chat & attachment persistence
+│   │   ├── EngineBridge.h/.mm      # Objective-C++ bridge with lifecycle & Jetsam guards
+│   │   ├── Info.plist              # App metadata & file-sharing configuration
+│   │   └── Qwen4iOS.entitlements   # Increased Memory Limit entitlement
+│   ├── generate_xcodeproj.py       # Stdlib-only Xcode project generator
+│   ├── deploy_to_iphone.sh         # USB convert, calibrate, build, sign, install & push helper
+│   └── calibration_prompts.txt     # Sample multilingual calibration prompts
+└── tools/                          # Official Qwen BF16 → Q4MOE weight conversion toolchain
+    ├── pack_q4moe.py               # Main BF16 converter (local & streaming)
+    ├── audit_layout.py             # Tensor layout & alignment planner
+    ├── qwen4_schema.py             # Model tensor schema specification
+    ├── fetch_refs.py               # Official HF safetensors header bootstrapper
+    ├── fit_q2.cpp                  # Native C++ quantizer helper
+    └── qwen4_shards.sha256         # Official BF16 shard SHA-256 verification list
 ```
 
 ---

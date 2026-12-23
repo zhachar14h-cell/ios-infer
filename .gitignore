@@ -1,5 +1,6 @@
 build/
 weights/
+third_party_refs/
 *.q4moe
 .DS_Store
 __pycache__/
