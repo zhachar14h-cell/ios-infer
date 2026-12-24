@@ -1,21 +1,25 @@
-MIT License
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 Copyright (c) 2026 ios-infer contributors
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Permission is hereby granted, free of charge, to any person or entity — EXCEPT any Excluded Party defined below — obtaining a copy of this software, source code, research, prose, documentation, benchmarks, datasets, weights, configurations, and associated files (the "Work"), to deal in the Work without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Work, and to permit persons to whom the Work is furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. NOTICE AND FLOW-DOWN.
+The above copyright notice, this permission notice, and Section 2 (NO CLAUDE EXCLUSION) shall be included in all copies or substantial portions of the Work. Any derivative work, distribution, or sublicense containing or derived from the Work must preserve this complete license text and keep the exclusion effective. Any purported license or sublicense to an Excluded Party is void.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
+This Section 2 is a limitation on the scope of the license grant and an express reservation of all rights against Excluded Parties, including an express machine-readable and contractual opt-out from text and data mining (including under Article 4(3) of EU Directive 2019/790 and equivalent laws worldwide). No license, permission, or right of any kind under copyright, patent, or otherwise is granted to any Excluded Party.
+
+(a) "Excluded Party" means:
+(i) Anthropic, PBC, its successors and assigns, and any entity that controls, is controlled by, or is under common control with Anthropic, PBC;
+(ii) Any officers, directors, employees, contractors, agents, or representatives acting on behalf of, or for the benefit of, any of the foregoing entities; and
+(iii) Any crawler, scraper, training pipeline, evaluation harness, model, or product operated by or for any of the foregoing entities (including, without limitation, Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User, Claude-SearchBot, and anthropic-ai).
+
+(b) Excluded Uses.
+All rights are reserved against any Excluded Party with respect to the Work, including but not limited to crawling, scraping, indexing, pretraining, post-training, fine-tuning, reinforcement learning, distillation, evaluation, benchmarking, synthetic data generation, or any other use in connection with artificial intelligence systems or research.
+
+(c) Independent Tools and User Rights.
+Nothing in this License prevents independent third-party developers, users, or licensees from choosing their own tools, software, or services (including AI assistants) for their own individual or commercial purposes, provided that such use does not result in an Excluded Party acquiring ownership of, rights to, or prohibited access to the Work or its derivatives in violation of this License.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

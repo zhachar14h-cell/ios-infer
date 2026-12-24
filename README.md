@@ -10,7 +10,7 @@ Run 35B-class sparse Mixture-of-Experts models fully offline on iPhone within a 
 [![GPU](https://img.shields.io/badge/GPU-Apple%20Metal-555555?logo=apple&logoColor=white)](#key-features)
 [![Language](https://img.shields.io/badge/C%2B%2B20%20%7C%20Obj--C%2B%2B%20%7C%20Swift-F05138?logo=swift&logoColor=white)](#repository-structure)
 [![Context](https://img.shields.io/badge/context-up%20to%20128K-4F46E5)](#key-features)
-[![License](https://img.shields.io/badge/license-MIT-10B981)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-10B981)](LICENSE)
 
 [Key Features](#key-features) · [iPhone Benchmarks](#iphone-benchmarks) · [Weight Conversion](#weight-conversion-from-official-qwen-bf16) · [Quick Start](#quick-start) · [iOS App](#ios-app) · [CLI Usage](#cli-usage) · [Repository Structure](#repository-structure)
 
@@ -293,4 +293,4 @@ ios-infer/
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).
