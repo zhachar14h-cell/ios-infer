@@ -103,11 +103,6 @@ private struct Settings {
     var reusePrefix = true
     var depth = 2
     var prefetch = true
-    var greedy = true
-    var temperature = 1.0
-    var topP = 0.95
-    var topK = 20
-    var penalty = 0.0
     var limit = 512
     var effort = Effort.off {
         didSet {
@@ -116,25 +111,19 @@ private struct Settings {
     }
     var preserveThinking = true
 
-    mutating func applyRecommendedSampling() {
-        greedy = false
-        temperature = effort == .off ? 0.7 : 1.0
-        topP = effort == .off ? 0.80 : 0.95
-        topK = 20
-        penalty = effort == .off ? 1.5 : 0.0
-    }
-
     func options() -> Q4GenerationOptions {
         let value = Q4GenerationOptions()
+        let thinking = effort != .off
         value.contextLength = context.rawValue
         value.reusePrefix = reusePrefix
         value.depth = UInt32(depth)
         value.prefetch = prefetch
-        value.greedy = greedy
-        value.temperature = temperature
-        value.topP = topP
-        value.topK = UInt32(topK)
-        value.presencePenalty = penalty
+        value.greedy = false
+        // Official Qwen4 presets (min_p=0.0 and repetition_penalty=1.0 are engine defaults/no-ops).
+        value.temperature = thinking ? 1.0 : 0.7
+        value.topP = thinking ? 0.95 : 0.80
+        value.topK = 20
+        value.presencePenalty = thinking ? 0.0 : 1.5
         value.maxTokens = UInt32(limit)
         value.reasoningEffort = effort.rawValue
         value.preserveThinking = preserveThinking
@@ -1383,11 +1372,10 @@ private struct ControlsView: View {
                     EffortPicker(effort: $settings.effort).pickerStyle(.segmented)
                     Toggle("Preserve prior thinking", isOn: $settings.preserveThinking)
                     Stepper("Reply limit · \(settings.limit) tokens", value: $settings.limit, in: 64...8192, step: 64)
-                    Button("Apply recommended sampling") { settings.applyRecommendedSampling() }
                 } header: {
                     Text("Thinking")
                 } footer: {
-                    Text("Thinking and the answer share the reply limit. Preserving earlier thinking uses more context.")
+                    Text("Thinking and the answer share the reply limit. Official Qwen4 sampling presets apply automatically for thinking and non-thinking modes.")
                 }
                 Section("Multi-token prediction") {
                     Picker("MTP depth", selection: $settings.depth) {
@@ -1396,19 +1384,6 @@ private struct ControlsView: View {
                         Text("B=3").tag(2)
                     }.pickerStyle(.segmented)
                     Toggle("Cross-layer prefetch", isOn: $settings.prefetch)
-                }
-                Section("Sampling") {
-                    Picker("Decoding", selection: $settings.greedy) {
-                        Text("Greedy").tag(true)
-                        Text("Sample").tag(false)
-                    }.pickerStyle(.segmented)
-                    if !settings.greedy {
-                        setting("Temperature", value: $settings.temperature, range: 0.05...2)
-                        setting("Top-P", value: $settings.topP, range: 0.05...1)
-                        Stepper("Top-K · \(settings.topK == 0 ? "All" : String(settings.topK))",
-                                value: $settings.topK, in: 0...200)
-                    }
-                    setting("Presence penalty", value: $settings.penalty, range: -2...2)
                 }
                 Text("The engine may lower the selected depth to manage memory and heat.").font(.footnote)
                 Section("Current chat") {
@@ -1443,13 +1418,6 @@ private struct ControlsView: View {
             Text("System prompt")
         } footer: {
             Text("Changes are saved to this chat and applied as the system prompt on the next reply.")
-        }
-    }
-
-    private func setting(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        VStack {
-            LabeledContent(label, value: number(value.wrappedValue, digits: 2)).monospacedDigit()
-            Slider(value: value, in: range, step: 0.05) { Text(label) }
         }
     }
 }

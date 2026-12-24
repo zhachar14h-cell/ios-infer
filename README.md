@@ -20,7 +20,7 @@ Run 35B-class sparse Mixture-of-Experts models fully offline on iPhone within a 
 
 ## Highlights
 
-- **24.87 tok/s median (27.68 tok/s peak)** measured decode throughput and **39.79 tok/s median (40.89 tok/s peak)** prefill on a physical **iPhone 18 Pro** within a **6.00 GiB** iOS per-process memory ceiling.
+- **35.85 tok/s median (36.37 tok/s peak)** measured decode throughput and **46.34 tok/s median (46.82 tok/s peak)** prefill on a physical **iPhone 18 Pro** at just **5.10 GB** peak memory (**>1.34 GB** OS headroom remaining within the 6.00 GiB iOS ceiling).
 - **4.56× smaller than official BF16 (113.65 GB → 24.90 GB)** while retaining strong accuracy under the iPhone 6,000 MB memory cap: **66.1%** MMLU-Pro (vs. 67.1% official BF16), **40.0%** GPQA Diamond (vs. 46.7% official BF16), and **85.0%** HumanEval pass@1.
 - **Direct conversion from official Qwen BF16 weights** — no pre-packed weights are redistributed; convert directly from the official `Qwen/Qwen4-35B-A3B` BF16 checkpoint (locally or via resumable streaming) using the included [`tools/pack_q4moe.py`](tools/pack_q4moe.py) script.
 - **Zero external runtime dependencies** — built purely on Apple system frameworks (`Metal`, `Foundation`, `SwiftUI`, `UIKit`, `ImageIO`, `CoreGraphics`).
@@ -47,16 +47,17 @@ Run 35B-class sparse Mixture-of-Experts models fully offline on iPhone within a 
 
 ### On-Device Throughput — Physical iPhone 18 Pro
 
-Measured on a physical **iPhone 18 Pro** (`iPhone19,2`, iOS 27.0, 256 GB) signed with the `com.apple.developer.kernel.increased-memory-limit` entitlement (**6.00 GiB** observed per-process Jetsam ceiling), running three consecutive `standard-warm-v1` benchmark runs on weights converted from official `Qwen/Qwen4-35B-A3B` BF16:
+Measured on a physical **iPhone 18 Pro** (`iPhone19,2`, iOS 27.0, 256 GB) signed with the `com.apple.developer.kernel.increased-memory-limit` entitlement (**6.00 GiB** observed per-process Jetsam ceiling), running three consecutive `standard-warm-v1` benchmark runs on the **24.90 GB** v2 pack converted from official `Qwen/Qwen4-35B-A3B` BF16:
 
 | Metric | Run 1 | Run 2 | Run 3 | Median |
 | :--- | :---: | :---: | :---: | :---: |
-| **Prefill Speed** | 39.79 tok/s | 39.65 tok/s | 40.89 tok/s | **39.79 tok/s** |
-| **Decode Speed (`B=3`)** | 24.87 tok/s | 24.17 tok/s | **27.68 tok/s** | **24.87 tok/s** |
-| **Hot-Expert Hit Rate** | 56.91% | 56.88% | 56.88% | **56.88%** |
-| **Prefetch Hit Rate** | 73.70% | 73.70% | 73.70% | **73.70%** |
-| **Peak Memory Footprint** | 6,103 MB | 6,103 MB | 6,103 MB | **6,103 MB** |
-| **Min / End OS Headroom** | 342 / 380 MB | 377 / 380 MB | 378 / 380 MB | **377 / 380 MB** |
+| **Prefill Speed** | 46.34 tok/s | 45.35 tok/s | **46.82 tok/s** | **46.34 tok/s** |
+| **Decode Speed (`B=3`)** | 34.54 tok/s | 35.85 tok/s | **36.37 tok/s** | **35.85 tok/s** |
+| **Mean Accepted Drafts** | 1.40 | 1.40 | 1.40 | **1.40** |
+| **Hot-Expert Hit Rate** | 73.19% | 74.48% | 74.29% | **74.29%** |
+| **Prefetch Hit Rate** | 65.11% | 65.25% | 64.98% | **65.11%** |
+| **Peak Memory Footprint** | 5,101 MB | 5,102 MB | 5,102 MB | **5,102 MB** |
+| **Min / End OS Headroom** | 1,342 / 1,411 MB | 1,342 / 1,410 MB | 1,342 / 1,409 MB | **1,342 / 1,410 MB** |
 | **Thermal State** | Nominal | Nominal | Nominal | **Nominal** |
 
 ### Quality & Footprint — Official Qwen4-35B-A3B (BF16) vs. `ios-infer`
@@ -199,7 +200,7 @@ The SwiftUI app is organized into three tabs:
   - Multimodal attachments via **Camera** or **Photo Library**
   - Reasoning effort selector (`Off`, `Low`, `High`, `XHigh`) with expandable **Thinking** blocks
   - Full conversation history with search, **Pin**, **Rename**, **Duplicate**, **Branch from here**, **Edit & Resend**, **Regenerate**, and `.md` export
-  - Per-chat system prompts, sampling presets, and context window selector (`8K` / `32K` / `64K` / `128K`)
+  - Per-chat system prompts, automatic official Qwen4 sampling presets, and context window selector (`8K` / `32K` / `64K` / `128K`)
 - **Telemetry**
   - Live prefill/decode throughput, speculative acceptance rate, hot-expert & prefetch hit rates
   - Real-time physical memory footprint, OS available headroom, and thermal state
