@@ -19,6 +19,20 @@
 
 namespace q4ios {
 using namespace detail;
+std::size_t detail::rowBytes(Codec c, std::size_t n) {
+    switch (c) {
+        case Codec::Q2_5: case Codec::Q3_5:
+            check(n%64==0, "incomplete affine group");
+            return (n/64)*(c==Codec::Q2_5 ? 20 : 28);
+        case Codec::Q4_25:
+            check(n==64 || n%128==0, "incomplete Q4 group");
+            return ((n+127)/128)*68;
+        case Codec::BF16: return n*2;
+        case Codec::FP32: return n*4;
+        default: throw std::runtime_error("unsupported linear codec");
+    }
+}
+
 std::optional<uint64_t> availableMemory() {
 #if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
     return os_proc_available_memory();
@@ -241,7 +255,17 @@ uint64_t ReadTicket::lastGpuUse() const { return transfer_ ? transfer_->fence->l
 bool ReadTicket::pinned() const { return transfer_ && transfer_->hot; }
 
 namespace {
-constexpr std::size_t embedRows = 4096;
+// Acquire under the writer's mutex. The command's completion handler may
+// release the last reference on any thread, without needing that mutex.
+template<class T>
+std::shared_ptr<void> gpuLease(const std::shared_ptr<T>& owner) {
+    ++owner->readers;
+    return {owner.get(), [owner](void*) {
+        if (!--owner->readers) owner->readers.notify_all();
+    }};
+}
+constexpr uint32_t embedRows = 4096;
+constexpr uint32_t hashSize = 2*embedRows, hashMask = hashSize-1;
 
 struct CoreLayout {
     const ModelFiles& files;
@@ -292,35 +316,77 @@ struct ResidentCoreLoader::EmbeddingCache {
     Fd fd;
     const CoreEntry& entry;
     std::mutex lock;
+    std::atomic<unsigned> readers{0};
     std::array<uint32_t,embedRows> ids;
     std::array<bool,embedRows> referenced{};
-    std::size_t hand = 0;
-    std::vector<std::byte> data;
+    uint32_t hand = 0;
+    MetalBuffer data, hash;
+    EmbedHashEntry* table;
 
     static std::size_t bytes(const CoreEntry& e) {
-        return up(sizeof(EmbeddingCache),page) + up(embedRows*e.rowBytes,page);
+        return up(sizeof(EmbeddingCache),page) + up(embedRows*e.rowBytes,page)
+               + up(hashSize*sizeof(EmbedHashEntry),page);
     }
-    EmbeddingCache(Fd reader, const CoreEntry& e)
-        : fd(std::move(reader)), entry(e), data(embedRows*e.rowBytes) {
+    EmbeddingCache(Fd reader, const CoreEntry& e, const MetalContext& metal)
+        : fd(std::move(reader)), entry(e), data(metal.resident(up(embedRows*e.rowBytes,page))),
+          hash(metal.resident(up(hashSize*sizeof(EmbedHashEntry),page))),
+          table(static_cast<EmbedHashEntry*>(hash.contents())) {
         ids.fill(UINT32_MAX);
+        std::fill_n(table, hashSize, EmbedHashEntry{UINT32_MAX,0});
     }
-    const std::byte* row(uint32_t id) {
+    static uint32_t home(uint32_t id) { return (id*2654435761u)&hashMask; }
+    uint32_t find(uint32_t id) const {
+        auto i = home(id);
+        while (table[i].id != UINT32_MAX && table[i].id != id) i = (i+1)&hashMask;
+        return i;
+    }
+    void erase(uint32_t id) {
+        auto hole = find(id);
+        // Move back exactly the entries whose linear probe crosses the hole,
+        // including clusters that wrap around the end of the table.
+        for (auto i = (hole+1)&hashMask; table[i].id != UINT32_MAX; i = (i+1)&hashMask) {
+            const auto start = home(table[i].id);
+            if (((hole-start)&hashMask) < ((i-start)&hashMask)) {
+                table[hole] = table[i];
+                hole = i;
+            }
+        }
+        table[hole] = {UINT32_MAX,0};
+    }
+    const std::byte* row(uint32_t id, std::unique_lock<std::mutex>& hold) {
         check(id < entry.dims[0], "token outside vocabulary");
-        auto slot = std::size_t(std::find(ids.begin(),ids.end(),id)-ids.begin());
-        if (slot == embedRows) {
+        auto i = find(id);
+        // Never stall a second GPU reader while an earlier command is
+        // still being encoded. Another writer can fill this row as we wait.
+        while (table[i].id == UINT32_MAX) {
+            auto n = readers.load();
+            if (!n) break;
+            hold.unlock();
+            readers.wait(n);
+            hold.lock();
+            i = find(id);
+        }
+        auto slot = table[i].slot;
+        auto* base = static_cast<std::byte*>(data.contents());
+        if (table[i].id == UINT32_MAX) {
             while (referenced[hand]) {
                 referenced[hand] = false;
                 hand = (hand+1)%embedRows;
             }
             slot = hand;
             hand = (hand+1)%embedRows;
-            ids[slot] = UINT32_MAX; // A failed pread can leave a partial row.
-            preadAll(fd.value,data.data()+slot*entry.rowBytes,entry.rowBytes,
+            if (ids[slot] != UINT32_MAX) {
+                erase(ids[slot]);
+                ids[slot] = UINT32_MAX; // A failed pread can leave a partial row.
+                i = find(id);
+            }
+            preadAll(fd.value,base+slot*entry.rowBytes,entry.rowBytes,
                      entry.offset+uint64_t(id)*entry.rowBytes);
             ids[slot] = id;
+            table[i] = {id,slot};
         }
         referenced[slot] = true;
-        return data.data()+slot*entry.rowBytes;
+        return base+slot*entry.rowBytes;
     }
 };
 
@@ -356,7 +422,7 @@ ResidentCoreLoader::ResidentCoreLoader(const ModelFiles& files, const MetalConte
             bindings_[&e-files.entries().data()].push_back({slab,cursor,n,pos/e.rowBytes});
         });
     }
-    if (plan.embedding) embedding_ = std::make_shared<EmbeddingCache>(std::move(fd),*plan.embedding);
+    if (plan.embedding) embedding_ = std::make_shared<EmbeddingCache>(std::move(fd),*plan.embedding,metal);
     allocated_ += embedCacheBytes();
     charge_ = files_.chargeCore(allocated_);
 }
@@ -366,18 +432,64 @@ std::size_t ResidentCoreLoader::embedRowBytes() const {
 std::size_t ResidentCoreLoader::embedCacheBytes() const {
     return embedding_ ? EmbeddingCache::bytes(embedding_->entry) : 0;
 }
+View ResidentCoreLoader::embedCacheData() const {
+    return embedding_ ? View{embedding_->data,0,embedRows*embedRowBytes()} : View{};
+}
+View ResidentCoreLoader::embedHashTable() const {
+    return embedding_ ? View{embedding_->hash,0,hashSize*sizeof(EmbedHashEntry)} : View{};
+}
+uint32_t ResidentCoreLoader::embedCacheSlots() const { return embedding_ ? embedRows : 0; }
+uint32_t ResidentCoreLoader::embedHashSize() const { return embedding_ ? hashSize : 0; }
+std::shared_ptr<void> ResidentCoreLoader::leaseEmbeddings() const {
+    if (!embedding_) return {};
+    std::lock_guard hold(embedding_->lock);
+    return gpuLease(embedding_);
+}
+void ResidentCoreLoader::warmEmbeddings(std::span<const uint32_t> ids) const {
+    if (!embedding_) return;
+    std::unique_lock hold(embedding_->lock);
+    for (auto id : ids) embedding_->row(id,hold);
+}
+void ResidentCoreLoader::prewarmTopRows(uint32_t count) const {
+    if (!embedding_ || !count) return;
+    std::unique_lock hold(embedding_->lock);
+    auto& e = *embedding_;
+    while (auto n = e.readers.load()) {
+        hold.unlock();
+        e.readers.wait(n);
+        hold.lock();
+    }
+    const auto n = std::min<uint32_t>({count,embedRows,uint32_t(e.entry.dims[0])});
+    if (!n) return;
+    if (e.ids[0] == UINT32_MAX && e.hand == 0) {
+        preadAll(e.fd.value,e.data.contents(),size_t(n)*e.entry.rowBytes,e.entry.offset);
+        for (uint32_t id = 0; id < n; ++id) {
+            e.ids[id] = id;
+            e.referenced[id] = false;
+            e.table[e.find(id)] = {id,id};
+        }
+        e.hand = n % embedRows;
+        return;
+    }
+    for (uint32_t id = 0; id < n; ++id) e.row(id,hold);
+}
 void ResidentCoreLoader::gatherEmbeddings(std::span<const uint32_t> ids, std::span<std::byte> dst) const {
     const auto stride = embedRowBytes();
     check(embedding_ && !ids.empty() && ids.size() <= 64 && dst.size() == ids.size()*stride,
           "invalid embedding gather");
-    std::lock_guard hold(embedding_->lock);
+    std::unique_lock hold(embedding_->lock);
     for (auto id : ids) {
-        std::memcpy(dst.data(),embedding_->row(id),stride);
+        std::memcpy(dst.data(),embedding_->row(id,hold),stride);
         dst = dst.subspan(stride);
     }
 }
 std::span<const TensorSlice> ResidentCoreLoader::tensor(std::string_view name) const {
     return bindings_.at(&files_.find(name)-files_.entries().data());
+}
+
+std::size_t ExpertStreamer::hotTableBytes(const Header& h) {
+    check(h.role == Role::Routed && h.experts, "invalid hot table dimensions");
+    return up((h.recordCount/h.experts)*(h.experts+1)*sizeof(HotExpertSlot),page);
 }
 
 struct ExpertStreamer::Impl {
@@ -389,6 +501,15 @@ struct ExpertStreamer::Impl {
     Ring ring;
     std::vector<std::weak_ptr<Transfer>> active;
     std::vector<Read> hot;
+    struct Layer {
+        View table;
+        std::vector<MetalBuffer> resources;
+        std::size_t shared = 0; // shared slabs precede the routed buffers
+        std::atomic<unsigned> readers{0};
+    };
+    MetalBuffer table;
+    std::vector<std::shared_ptr<Layer>> layers;
+    const std::size_t gateBytes;
     std::vector<uint32_t> pinned, order;
     enum class Recency : uint8_t { Cold, Seen, Admitted, Referenced };
     std::vector<Recency> recency;
@@ -404,9 +525,20 @@ struct ExpertStreamer::Impl {
     Impl(const ModelFiles& f, const MetalContext& m, IoOptions opt)
         : files(f), metal(m), options(opt), h(files.header(Role::Routed)),
           ring(m, opt.slots, h.recordStride), active(h.recordCount), hot(h.recordCount),
-          recency(h.recordCount),
+          table(m.resident(hotTableBytes(h))), layers(h.recordCount/h.experts),
+          gateBytes(h.intermediate*rowBytes(h.codec,h.hidden)), recency(h.recordCount),
           workers(files, Role::Routed, opt.ioSplit, opt.noCache) {
         check(opt.slots <= h.recordCount, "ring larger than expert set");
+        const auto stride = (h.experts+1)*sizeof(HotExpertSlot);
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            auto layer = std::make_shared<Layer>();
+            layer->table = {table,i*stride,stride};
+            layer->resources.reserve(h.experts+3);
+            auto entries = layer->table.data<HotExpertSlot>();
+            for (uint32_t e = 0; e <= h.experts; ++e)
+                entries[e] = {0,0,0,0,e,0};
+            layers[i] = std::move(layer);
+        }
         pinned.reserve(h.recordCount);
         clock.reserve(h.recordCount);
         for (auto rank : files.ranking()) order.push_back(rank.layer*h.experts+rank.expert);
@@ -418,6 +550,27 @@ struct ExpertStreamer::Impl {
         });
     }
     size_t capacity() const { return pinned.size()+clock.size()+vacant.size(); }
+    void install(uint32_t k, Read read) {
+        auto& layer = *layers[k/h.experts];
+        uint32_t e = k%h.experts;
+        auto addr = read->buffer.gpuAddress()+read->offset;
+        layer.table.data<HotExpertSlot>()[e] = {addr,addr+gateBytes,addr+2*gateBytes,0,e,0};
+        layer.resources.push_back(read->buffer);
+        hot[k] = std::move(read);
+    }
+    void evict(uint32_t k) {
+        auto& layer = *layers[k/h.experts];
+        uint32_t e = k%h.experts;
+        layer.table.data<HotExpertSlot>()[e] = {0,0,0,0,e,0};
+        auto& resources = layer.resources;
+        auto buffer = hot[k]->buffer.native();
+        auto it = std::find_if(resources.begin()+layer.shared,resources.end(),
+                               [buffer](const auto& b) { return b.native() == buffer; });
+        std::iter_swap(it,resources.end()-1);
+        resources.pop_back();
+        hot[k].reset();
+        recency[k] = Recency::Cold;
+    }
     void consider(const Read& read, uint32_t k) {
         if ((!clock.empty() || !vacant.empty()) && k < h.recordCount-h.experts)
             ring.consider(read, k);
@@ -429,6 +582,9 @@ struct ExpertStreamer::Impl {
                 recency[k] = Recency::Seen;
                 return;
             }
+            // Never reserve a staging slot waiting for a leased destination.
+            // That layer's own cold wave may need every slot in the ring.
+            if (layers[k/h.experts]->readers) return;
             auto read = std::make_shared<Transfer>();
             read->fence = std::make_shared<Fence>();
             if (!vacant.empty()) {
@@ -439,8 +595,7 @@ struct ExpertStreamer::Impl {
                 auto victim = clockVictim();
                 if (!victim) return;
                 read->buffer = hot[*victim]->buffer;
-                hot[*victim].reset();
-                recency[*victim] = Recency::Cold;
+                evict(*victim);
                 *victim = k;
                 ++counters.evictions;
             }
@@ -448,14 +603,14 @@ struct ExpertStreamer::Impl {
             read->bytes = h.recordStride;
             read->hot = true;
             read->publish();
-            hot[k] = std::move(read);
+            install(k,std::move(read));
             recency[k] = Recency::Admitted;
             ++counters.promotions;
         });
     }
     bool idle(uint32_t k) const {
         auto& read = hot[k];
-        if (read.use_count() != 1) return false;
+        if (layers[k/h.experts]->readers || read.use_count() != 1) return false;
         std::lock_guard hold(read->fence->commit);
         return read->fence->complete();
     }
@@ -471,7 +626,7 @@ struct ExpertStreamer::Impl {
         }
         return nullptr;
     }
-    Read hit(uint32_t k) {
+    void recordHit(uint32_t k) {
         if (hot[k]) {
             ++counters.pinnedHits;
             if (recency[k] == Recency::Admitted || recency[k] == Recency::Referenced) {
@@ -479,6 +634,9 @@ struct ExpertStreamer::Impl {
                 ++counters.dynamicHits;
             }
         }
+    }
+    Read hit(uint32_t k) {
+        recordHit(k);
         return hot[k];
     }
 
@@ -537,7 +695,7 @@ struct ExpertStreamer::Impl {
         auto core = files.header(Role::Core).fileBytes;
         if (live) core = std::min(live,core);
         auto extra = subtract(live,core);
-        for (auto cost : {core, h.headerBytes,
+        for (auto cost : {core, h.headerBytes, uint64_t(table.size()),
                           files.header(Role::Ple).headerBytes, options.otherBytes, options.extraBytes, options.tileBytes,
                           std::max(extra, options.slabSlack), options.guardBytes,
                           uint64_t(options.slots)*h.recordStride})
@@ -674,6 +832,46 @@ void ExpertStreamer::setExtraBytes(uint64_t bytes) {
     impl_->options.extraBytes = bytes;
 }
 unsigned ExpertStreamer::slotCount() const { return impl_->options.slots; }
+void ExpertStreamer::setSharedExpert(uint32_t layer, View gate, View up, View down) {
+    auto& p = *impl_;
+    auto address = [](const View& view, std::size_t need) {
+        auto base = view.buffer.gpuAddress();
+        check(base && view.bytes >= need && view.offset%16 == 0 && view.offset <= view.buffer.size() &&
+              view.bytes <= view.buffer.size()-view.offset, "invalid shared expert matrix");
+        return base+view.offset;
+    };
+    HotExpertSlot slot{address(gate,p.gateBytes),address(up,p.gateBytes),
+                      address(down,p.h.hidden*rowBytes(p.h.codec,p.h.intermediate)),0,p.h.experts,0};
+    std::lock_guard lock(p.lock);
+    auto& l = *p.layers.at(layer);
+    auto& entry = l.table.data<HotExpertSlot>()[p.h.experts];
+    if (entry.gate == slot.gate && entry.up == slot.up && entry.down == slot.down) return;
+    check(!l.readers, "hot layer in use during shared binding");
+    // These matrices may straddle core slabs. Retain each distinct slab.
+    auto& r = l.resources;
+    r.erase(r.begin(),r.begin()+l.shared);
+    l.shared = 0;
+    for (auto* b : {&gate.buffer,&up.buffer,&down.buffer}) {
+        auto end = r.begin()+l.shared;
+        if (std::none_of(r.begin(),end,[&](const auto& other) { return b->native() == other.native(); })) {
+            r.insert(end,*b);
+            ++l.shared;
+        }
+    }
+    entry = slot;
+}
+HotLayerSnapshot ExpertStreamer::snapshotLayer(uint32_t layer) {
+    auto& p = *impl_;
+    std::lock_guard lock(p.lock);
+    const auto& l = p.layers.at(layer);
+    p.retire();
+    return {l->table,l->resources,l->resources.size() == p.h.experts+l->shared,gpuLease(l)};
+}
+void ExpertStreamer::recordHotHits(uint32_t layer, std::span<const uint32_t> hotIds) {
+    auto& p = *impl_;
+    std::lock_guard lock(p.lock);
+    for (auto id : hotIds) p.recordHit(p.key(layer,id));
+}
 std::vector<ReadTicket> ExpertStreamer::pinnedLayer(uint32_t layer) const {
     auto& p = *impl_;
     std::lock_guard lock(p.lock);
@@ -723,7 +921,7 @@ void ExpertStreamer::Impl::resize(Phase phase, std::size_t maximum,
             // previous target-only pool (and its caller-held entries) intact.
             if (p.options.pinDraft && !p.pinned.empty() && p.pinned.size() < p.h.experts &&
                 p.pinned.front() >= p.h.recordCount-p.h.experts) {
-                for (auto k : p.pinned) p.hot[k].reset();
+                for (auto k : p.pinned) p.evict(k);
                 p.pinned.clear();
             }
             p.allowPrediction = prediction;
@@ -749,11 +947,11 @@ void ExpertStreamer::Impl::resize(Phase phase, std::size_t maximum,
         check(idle(pinned[i]), "hot slot in use at phase boundary");
     for (auto i = target-ranked; i < clock.size(); ++i)
         check(idle(clock[i]), "hot slot in use at phase boundary");
+    for (auto i = keep; i < ranked; ++i)
+        check(!layers[order[skip+i]/h.experts]->readers, "hot slot in use at phase boundary");
     vacant.resize(std::min<size_t>(vacant.size(), subtract(target-ranked, clock.size())));
     while (clock.size() > target-ranked) {
-        auto k = clock.back();
-        hot[k].reset();
-        recency[k] = Recency::Cold;
+        evict(clock.back());
         clock.pop_back();
     }
     if (target == ranked) {
@@ -761,7 +959,7 @@ void ExpertStreamer::Impl::resize(Phase phase, std::size_t maximum,
         std::fill(recency.begin(), recency.end(), Recency::Cold);
     }
     while (pinned.size() > keep) {
-        hot[pinned.back()].reset();
+        evict(pinned.back());
         pinned.pop_back();
     }
     while (pinned.size() < ranked) {
@@ -798,7 +996,7 @@ void ExpertStreamer::Impl::resize(Phase phase, std::size_t maximum,
         // immutable key remains independent and valid through its last use.
         for (std::size_t i = 0; i < count; ++i) {
             auto k = order[skip+pinned.size()];
-            hot[k] = std::move(ready[i]);
+            install(k,std::move(ready[i]));
             pinned.push_back(k);
         }
     }

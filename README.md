@@ -21,6 +21,7 @@ Run 35B-class sparse Mixture-of-Experts models fully offline on iPhone within a 
 ## Highlights
 
 - **24.87 tok/s median (27.68 tok/s peak)** measured decode throughput and **39.79 tok/s median (40.89 tok/s peak)** prefill on a physical **iPhone 18 Pro** within a **6.00 GiB** iOS per-process memory ceiling.
+- **24.90 GB compact v2 iPhone pack** (-29.3% smaller on disk than v1) with major accuracy gains under the iPhone 6,000 MB memory cap: **85.0%** HumanEval pass@1, **66.1%** MMLU-Pro, and **40.0%** GPQA Diamond.
 - **Direct conversion from official Qwen BF16 weights** — no pre-packed weights are redistributed; convert directly from the official `Qwen/Qwen4-35B-A3B` BF16 checkpoint (locally or via resumable streaming) using the included [`tools/pack_q4moe.py`](tools/pack_q4moe.py) script.
 - **Zero external runtime dependencies** — built purely on Apple system frameworks (`Metal`, `Foundation`, `SwiftUI`, `UIKit`, `ImageIO`, `CoreGraphics`).
 - **Flagship offline iOS app** featuring streaming Markdown chat, multimodal image input, configurable reasoning effort, live hardware telemetry, and full conversation management.
@@ -32,7 +33,8 @@ Run 35B-class sparse Mixture-of-Experts models fully offline on iPhone within a 
 | Area | Capabilities |
 | :--- | :--- |
 | **Native Metal Engine** | Pure C++20 / Objective-C++ runtime with custom Metal compute shaders for iOS and macOS, plus runtime Metal 4 support on compatible Apple GPUs. |
-| **Memory-Aware Execution** | Runs strictly inside iOS Jetsam limits with automatic memory headroom monitoring, thermal throttling response, and on-demand resource management. |
+| **Adaptive Speculative Decoding** | Built-in multi-token speculative decoding with adaptive draft depth, hybrid suffix drafting, and lossless greedy verification. |
+| **Memory-Aware Execution** | Runs strictly inside iOS Jetsam limits with automatic memory headroom monitoring, thermal throttling response, and on-demand KV/cache growth. |
 | **Long Context & Reuse** | Dynamic context window scaling (**8K / 32K / 64K / 128K**) with multi-turn prefix reuse for low-latency follow-up turns and regeneration. |
 | **Multimodal Vision** | Attach photos from Camera or Photo Library directly in chat; on-demand visual encoding releases memory immediately after processing. |
 | **Configurable Reasoning** | Built-in thinking effort controls (`Off`, `Low`, `High`, `XHigh`) with live collapsible thought traces and optional thinking-loop safeguards. |
@@ -43,9 +45,9 @@ Run 35B-class sparse Mixture-of-Experts models fully offline on iPhone within a 
 
 ## iPhone Benchmarks
 
-### On-Device Throughput — iPhone 18 Pro
+### On-Device Throughput — Physical iPhone 18 Pro
 
-Measured on a physical **iPhone 18 Pro** (`iPhone19,2`, iOS 27.0, 256 GB) signed with the `com.apple.developer.kernel.increased-memory-limit` entitlement (**6.00 GiB** observed per-process Jetsam ceiling), running the 35.22 GB pack converted from official `Qwen/Qwen4-35B-A3B` BF16 weights across three consecutive `standard-warm-v1` runs:
+Measured on a physical **iPhone 18 Pro** (`iPhone19,2`, iOS 27.0, 256 GB) signed with the `com.apple.developer.kernel.increased-memory-limit` entitlement (**6.00 GiB** observed per-process Jetsam ceiling), running three consecutive `standard-warm-v1` benchmark runs on the v1 baseline pack converted from official `Qwen/Qwen4-35B-A3B` BF16 weights:
 
 | Metric | Run 1 | Run 2 | Run 3 | Median |
 | :--- | :---: | :---: | :---: | :---: |
@@ -57,16 +59,27 @@ Measured on a physical **iPhone 18 Pro** (`iPhone19,2`, iOS 27.0, 256 GB) signed
 | **Min / End OS Headroom** | 342 / 380 MB | 377 / 380 MB | 378 / 380 MB | **377 / 380 MB** |
 | **Thermal State** | Nominal | Nominal | Nominal | **Nominal** |
 
-### End-to-End Capability Benchmarks (iPhone Pack)
+### Latest v2 iPhone Pack vs. v1 Baseline — Quality & Footprint
 
-Evaluated with greedy decoding on the iPhone quantized pack under the iPhone 18 Pro profile (`--iphone18pro-profile --mtp 2 --greedy`):
+Evaluated with the latest engine under the iPhone 18 Pro profile (`--iphone18pro-profile --ram-cap-mb 6000`, greedy decoding) on matched evaluation subsets converted from official `Qwen/Qwen4-35B-A3B` BF16 weights:
+
+| Benchmark / Metric | v1 Pack (35.22 GB) | **v2 Pack (24.90 GB)** | Delta |
+| :--- | :---: | :---: | :---: |
+| **On-Device Storage Size** | 35.22 GB | **24.90 GB** | **-29.3%** (-10.31 GB) |
+| **HumanEval** (pass@1, gate subset) | 55.0% (11 / 20) | **85.0% (17 / 20)** | **+30.0 pp** |
+| **GPQA Diamond** (generation) | 0.0% (0 / 12) | **33.3% (4 / 12)** | **+33.3 pp** |
+| **MMLU-Pro** (direct MCQ) | 53.6% (30 / 56) | **66.1% (37 / 56)** | **+12.5 pp** |
+| **GPQA Diamond** (direct MCQ) | 26.7% (16 / 60) | **40.0% (24 / 60)** | **+13.3 pp** |
+| **WikiText-2 Perplexity** (4,096 tokens) | 18.66 | **16.12** | **-2.54 PPL** |
+
+### Full-Split Reference Capability Benchmarks (v1 iPhone Pack)
 
 | Benchmark | Thinking Effort | Context | Score |
 | :--- | :---: | :---: | :---: |
 | **GSM8K** | Off | 8K | **82.0%** (82 / 100) |
-| **HumanEval** (pass@1) | Off | 8K | **62.8%** (103 / 164) |
+| **HumanEval** (pass@1, full split) | Off | 8K | **62.8%** (103 / 164) |
 | **MATH-500** | Low | 16K | **50.0%** (25 / 50) |
-| **MMLU-Pro** | Off | 8K | **41.4%** (29 / 70) |
+| **MMLU-Pro** (generation) | Off | 8K | **41.4%** (29 / 70) |
 
 ---
 
@@ -76,15 +89,22 @@ Evaluated with greedy decoding on the iPhone quantized pack under the iPhone 18 
 
 ### Conversion Requirements
 
-- Python 3.9+ with `numpy` (`pip install numpy`) and Apple Clang (`clang++`)
+- Python 3.9+ with `numpy` (`pip install numpy`) and Apple Clang (`clang++` with C++20)
 - `curl` 7.84+ (for streaming downloads from Hugging Face / ModelScope)
-- Disk space: **~35.25 GB** free for local BF16 conversion, or **~39.26 GB** free for streaming conversion
+- Disk space: **~25 GB** free for the compact v2 pack (~35.25 GB for the v1 pack, or ~39.26 GB for streaming)
 
 ### Option 1: Convert from a Local Official Qwen BF16 Checkpoint (Recommended)
 
 Point the converter to a complete local download of the official `Qwen/Qwen4-35B-A3B` BF16 checkpoint (`config.json`, `model.safetensors.index.json`, all 33 safetensors shards, and `tokenizer.json`). Source access is strictly read-only and supports resuming if interrupted:
 
 ```bash
+# Compact v2 iPhone pack (~24.90 GB, recommended)
+python3 tools/pack_q4moe.py \
+  --from-local /path/to/Qwen4-35B-A3B-BF16 \
+  --core-codec q4_down_bf16_up --ple-codec ple_q4 --quant-mode ls \
+  --out weights/qwen4-35b-a3b-ios
+
+# Default v1 pack (~35.22 GB)
 python3 tools/pack_q4moe.py \
   --from-local /path/to/Qwen4-35B-A3B-BF16 \
   --out weights/qwen4-35b-a3b-ios
@@ -98,10 +118,11 @@ Streams the official 33 BF16 shards with resumable HTTP Range requests and SHA-2
 # Bootstrap pinned metadata headers (first run only)
 python3 tools/fetch_refs.py
 
-# Stream and convert official Qwen/Qwen4-35B-A3B BF16 weights
+# Stream and convert official Qwen/Qwen4-35B-A3B BF16 weights (compact v2 pack)
 python3 tools/pack_q4moe.py \
   --from-hf Qwen/Qwen4-35B-A3B \
   --streaming-shards --jobs 8 \
+  --core-codec q4_down_bf16_up --ple-codec ple_q4 --quant-mode ls \
   --out weights/qwen4-35b-a3b-ios
 ```
 
@@ -117,13 +138,14 @@ python3 tools/pack_q4moe.py \
 
 ### Generated Output Files
 
-| File under `weights/qwen4-35b-a3b-ios/` | Default Size | Description |
-| :--- | ---: | :--- |
-| `resident_core.q4moe` | ~1.86 GB | Core layers & attention weights |
-| `routed_experts.q4moe` | ~10.32 GB | Routed MoE expert weights |
-| `ple_layer2.q4moe` | ~23.04 GB | Positional lookup embedding table |
-| `tokenizer.json` | ~13 MB | Official tokenizer |
-| `visual_encoder.q4moe` *(optional)* | ~0.25 GB | Vision encoder for image attachments |
+| File under `weights/qwen4-35b-a3b-ios/` | Compact v2 Size | Default v1 Size | Description |
+| :--- | ---: | ---: | :--- |
+| `resident_core.q4moe` | ~1.78 GB | ~1.86 GB | Core layers & attention weights |
+| `routed_experts.q4moe` | ~10.32 GB | ~10.32 GB | Routed MoE expert weights |
+| `ple_layer2.q4moe` | ~12.80 GB | ~23.04 GB | Positional lookup embedding table |
+| `tokenizer.json` | ~13 MB | ~13 MB | Official tokenizer |
+| `visual_encoder.q4moe` *(optional)* | ~0.25 GB | ~0.25 GB | Vision encoder for image attachments |
+| **Total (text-only)** | **~24.90 GB** | **~35.22 GB** | |
 
 ---
 
@@ -132,7 +154,7 @@ python3 tools/pack_q4moe.py \
 ### Prerequisites
 
 - **Apple Silicon Mac** with Xcode 16+ (including the iOS SDK and Metal toolchain)
-- **iPhone** running **iOS 18.0 or later** with Developer Mode enabled and **>36 GB** free storage
+- **iPhone** running **iOS 18.0 or later** with Developer Mode enabled and **>26 GB** free storage (for the v2 pack)
 - Apple Developer account (both Personal Team and paid Apple Developer Program teams are supported)
 
 ### 1. Clone & Build
@@ -161,21 +183,14 @@ ios/deploy_to_iphone.sh \
   --from-local /path/to/Qwen4-35B-A3B-BF16 \
   --calibrate --build --install --push-weights
 
-# Or stream directly from official HF/ModelScope and run every stage:
-ios/deploy_to_iphone.sh --all
+# Or push an already-converted compact v2 pack directory:
+WEIGHTS_DIR=weights/qwen4-35b-a3b-ios \
+ios/deploy_to_iphone.sh --calibrate --build --install --push-weights
 ```
 
 > On first install with a Personal Team certificate, open **Settings → General → VPN & Device Management** on your iPhone and trust your developer profile.
 
-You can also open `ios/Qwen4iOS.xcodeproj` directly in Xcode, choose your **Development Team** and unique **Bundle Identifier**, press **Run (`⌘R`)**, and push already-converted weights via:
-
-```bash
-WEIGHTS_DIR=weights/qwen4-35b-a3b-ios \
-BUNDLE_ID=com.yourname.ios-infer \
-ios/deploy_to_iphone.sh --push-weights
-```
-
-Then open the app on iPhone, go to **Models → Refresh**, verify the generation UUIDs match, and tap **Load model**.
+You can also open `ios/Qwen4iOS.xcodeproj` directly in Xcode, choose your **Development Team** and unique **Bundle Identifier**, press **Run (`⌘R`)**, and push already-converted weights via `ios/deploy_to_iphone.sh --push-weights`. Then open the app on iPhone, go to **Models → Refresh**, verify the generation UUIDs match, and tap **Load model**.
 
 ---
 

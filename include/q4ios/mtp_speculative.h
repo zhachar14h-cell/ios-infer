@@ -5,6 +5,7 @@
 #include <random>
 
 namespace q4ios {
+inline constexpr uint32_t maxShortlistIds=18432;
 struct Sampling {
     bool greedy = true;
     double temperature = 1, topP = .95, presencePenalty = 0;
@@ -18,6 +19,8 @@ struct Sampling {
     bool breakThinkingLoops = false;
     // Greedy only. A matched suffix takes precedence over the MTP draft.
     uint32_t ngramDraftDepth = 0;
+    // Greedy target verification only. Zero disables the cold record cap.
+    uint32_t maxSpecColdRecords = 416;
 };
 
 struct Probability { uint32_t id; double mass; };
@@ -33,6 +36,7 @@ struct DecodeResult {
     std::vector<uint32_t> tokens;
     uint64_t steps=0, verified=0, proposed=0, accepted=0, rejected=0, rebased=0;
     uint64_t ngramProposed=0, ngramAccepted=0;
+    uint64_t truncatedRounds=0, truncatedRows=0, specColdRecords=0, specColdSaved=0;
 };
 
 // The prompt supplies its last feature and either the final logits or a

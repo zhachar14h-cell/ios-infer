@@ -43,6 +43,9 @@ struct RooflineTelemetry {
     uint64_t emitted=0, steps=0, proposed=0, accepted=0, rejected=0, verified=0, rebased=0;
     uint32_t ngramDraftDepth=0;
     uint64_t ngramProposed=0, ngramAccepted=0;
+    uint32_t maxSpecColdRecords=0;
+    uint64_t truncatedRounds=0, truncatedRows=0, specColdRecords=0, specColdSaved=0;
+    uint64_t shortlistHeads=0, shortlistRows=0;
     double meanAccepted=0, meanProgress=0, b1TokPerSec=0, mtpTokPerSec=0;
     double peakRssMB=0, peakFootprintMB=0, minAvailableMB=-1, availableMB=-1, capMB=0, resizeSeconds=0;
     bool noCache=false, prefetch=false, segmented=false, iphone18Pro=false;

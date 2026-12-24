@@ -7,7 +7,11 @@
 #endif
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <optional>
+#if __has_feature(thread_sanitizer)
+#include <sanitizer/tsan_interface.h>
+#endif
 
 
 namespace q4ios {
@@ -20,19 +24,7 @@ id<MTLSharedEvent> event(const SharedEvent& e) { return (__bridge id<MTLSharedEv
 void require(id object, NSError* error, const char* name) {
     if (!object) throw std::runtime_error(std::string(name)+" "+(error ? error.localizedDescription.UTF8String : "failed"));
 }
-size_t rowBytes(Codec c, size_t n) {
-    switch (c) {
-        case Codec::Q2_5: case Codec::Q3_5:
-            check(n%64==0, "incomplete affine group");
-            return (n/64)*(c==Codec::Q2_5 ? 20 : 28);
-        case Codec::Q4_25:
-            check(n==64 || n%128==0, "incomplete Q4 group");
-            return ((n+127)/128)*68;
-        case Codec::BF16: return n*2;
-        case Codec::FP32: return n*4;
-        default: throw std::runtime_error("unsupported linear codec");
-    }
-}
+using detail::rowBytes;
 void need(const View& v, size_t bytes) {
     check(bytes && bytes<=v.bytes && v.offset<=v.buffer.size() && v.bytes<=v.buffer.size()-v.offset &&
           !(v.offset%4), "Metal view out of bounds or unaligned");
@@ -62,15 +54,31 @@ struct MatGrid {
         groupsX=(rows+nr-1)/nr;
     }
 };
-struct ArgExpert {
-    uint64_t gate, up, down, valid;
-    uint32_t id, pad;
-};
+using ArgExpert = HotExpertSlot;
 struct ArgMultiSlice {
     uint64_t w, y;
     uint32_t rows, first, outStride, mode, codec, groupEnd;
 };
 static_assert(sizeof(ArgExpert)==40 && sizeof(ArgMultiSlice)==40 && sizeof(Position)==12);
+
+struct RouteEventState {
+    struct FailedRange {
+        uint64_t first, last;
+        std::string error;
+    };
+    std::mutex lock;
+    std::vector<FailedRange> failed;
+
+    const FailedRange* findFailure(uint64_t value) const {
+        for (const auto& r : failed)
+            if (value >= r.first && value <= r.last) return &r;
+        return nullptr;
+    }
+    void recordFailure(uint64_t first, uint64_t last, std::string msg) {
+        if (!first || findFailure(first)) return;
+        failed.push_back({first, last, std::move(msg)});
+    }
+};
 
 // A decoder operation can fail between kernel calls (e.g. on arena
 // exhaustion). Roll back the whole pending stream on unwinding, including
@@ -130,9 +138,13 @@ struct Kernels::Impl {
     Pipeline load(const char* name) { return load(name,library); }
     Pipeline argmax_finish=load("argmax_finish");
     Pipeline argmax_part=load("argmax_part");
+    Pipeline argmax_shortlist=load("argmax_shortlist");
+    Pipeline argmax_shortlist_part=load("argmax_shortlist_part");
     Pipeline cache_values=load("cache_values");
     Pipeline causal_conv4=load("causal_conv4");
     Pipeline checkpoint_copy=load("checkpoint_copy");
+    Pipeline embed_cache_from_device_id=load("embed_cache_from_device_id");
+    Pipeline embed_from_device_id=load("embed_from_device_id");
     Pipeline gated_deltanet_prefill=load("gated_deltanet_prefill");
     Pipeline gated_deltanet_step=load("gated_deltanet_step");
     Pipeline gdn_prepare=load("gdn_prepare");
@@ -153,6 +165,8 @@ struct Kernels::Impl {
     Pipeline moe_fused_experts_swiglu=load("moe_fused_experts_swiglu");
     Pipeline moe_map=load("moe_map");
     Pipeline moe_map_bucketed=load("moe_map_bucketed");
+    Pipeline moe_probe_hot=load("moe_probe_hot");
+    Pipeline moe_probe_hot_bucketed=load("moe_probe_hot_bucketed");
     Pipeline moe_router_topk8=load("moe_router_topk8");
     Pipeline mrope_angles=load("mrope_angles");
     Pipeline ple_decode=load("ple_decode");
@@ -302,16 +316,47 @@ struct Kernels::Impl {
     std::vector<detail::Fence*> fences;
     std::vector<std::unique_lock<std::mutex>> locks;
     std::vector<std::shared_ptr<detail::Transfer>> held;
+    std::vector<std::shared_ptr<void>> leases;
     std::vector<std::pair<View,PleRows>> pleChecks;
+#ifdef Q4IOS_TESTING
+    std::vector<HotWavePlan> pinnedProbes;
+#endif
+    // A forward pass can consume several rings of cold reads before submit().
+    // Return each segment's slots on completion, retaining just its outcome.
+    struct Retirement {
+        std::vector<std::shared_ptr<detail::Transfer>> reads;
+        std::vector<std::shared_ptr<void>> leases;
+        std::exception_ptr failure;
+        double ready=0;
+        std::atomic<bool> done=false;
+
+        void complete(bool success) noexcept {
+            for (const auto& r:reads) {
+                if (!success) {
+                    if (!r->hot) r->fence->failed=true;
+                } else if (!failure) {
+                    try {
+                        r->checkPublished();
+                        ready=std::max(ready,r->readySeconds);
+                    } catch (...) { failure=std::current_exception(); }
+                }
+            }
+            leases.clear();
+            reads.clear();
+            done.store(true,std::memory_order_release);
+            done.notify_all();
+        }
+    };
     struct Segment {
         id<MTLCommandBuffer> cmd;
-        size_t first, last;
+        std::shared_ptr<Retirement> retirement;
         double committed;
     };
-    // held, pleChecks and the entire metadata high-water mark are retained
-    // across asynchronous flushes, including error paths.
+    // Metadata and PLE checks span the whole stream, including error paths.
     std::vector<Segment> flight;
-    size_t encoded=0;
+    id<MTLSharedEvent> routeEvent=nil;
+    std::shared_ptr<RouteEventState> routeState=std::make_shared<RouteEventState>();
+    uint64_t routeSeq=0, cmdFirstRouteSeq=0;
     double compute=0, stall=0;
     void drain() noexcept {
         if (flight.empty()) return;
@@ -320,8 +365,7 @@ struct Kernels::Impl {
         [flight.back().cmd waitUntilCompleted];
         for (auto& seg:flight) {
             if (seg.cmd.status<MTLCommandBufferStatusCompleted) [seg.cmd waitUntilCompleted];
-            if (seg.cmd.status!=MTLCommandBufferStatusCompleted)
-                for (size_t j=seg.first;j<seg.last;++j) if (!held[j]->hot) held[j]->fence->failed=true;
+            seg.retirement->done.wait(false,std::memory_order_acquire);
         }
     }
     struct Slab { MetalBuffer buffer; size_t used=0; };
@@ -330,11 +374,13 @@ struct Kernels::Impl {
     uint64_t count=0;
     explicit Impl(const MetalContext& m) : ctx(m), device((__bridge id<MTLDevice>)m.device()),
         queue((__bridge id<MTLCommandQueue>)m.queue()), library((__bridge id<MTLLibrary>)m.library()) {
+        routeEvent=[device newSharedEvent];
+        require(routeEvent,nil,"route shared event");
         fences.reserve(64);
         locks.reserve(64);
         held.reserve(272);
         pleChecks.reserve(16);
-        flight.reserve(4);
+        flight.reserve(48);
     }
     void command() {
         if (cmd) return;
@@ -446,10 +492,21 @@ void Kernels::discard() noexcept {
     p.end();
     p.boundPipeline=nil;
     p.cmd=nil;
+    if (p.cmdFirstRouteSeq) {
+        {
+            std::lock_guard hold(p.routeState->lock);
+            p.routeState->recordFailure(p.cmdFirstRouteSeq, p.routeSeq,
+                                        "route event discarded before submission");
+        }
+        p.cmdFirstRouteSeq=0;
+    }
     p.drain();
     p.flight.clear();
-    p.encoded=0;
     p.held.clear();
+    p.leases.clear();
+#ifdef Q4IOS_TESTING
+    p.pinnedProbes.clear();
+#endif
     p.pleChecks.clear();
     p.pleInFlight=0;
     // Positions and PLE hashes can span router/slot-driven submissions.
@@ -488,8 +545,8 @@ void Kernels::flush() {
     // Pinned transfers have no reusable staging slot. The retained owner
     // already prevents pool shrink through GPU retirement. In particular
     // avoid signaling 256 unused events for every fully pinned draft.
-    for (auto j=p.encoded;j<p.held.size();++j)
-        if (!p.held[j]->hot) fences.push_back(p.held[j]->fence.get());
+    for (const auto& read:p.held)
+        if (!read->hot) fences.push_back(read->fence.get());
     std::sort(fences.begin(),fences.end(),std::less<detail::Fence*>{});
     fences.erase(std::unique(fences.begin(),fences.end()),fences.end());
     {
@@ -516,14 +573,74 @@ void Kernels::flush() {
         // Reserve before committing so recording a successful submission cannot
         // allocate. A rejected command stays in p.cmd for discard() to drop.
         p.flight.reserve(p.flight.size()+1);
+        const uint64_t segFirst=p.cmdFirstRouteSeq;
+        const uint64_t segLast=segFirst ? p.routeSeq : 0;
+        auto retirement=std::make_shared<Impl::Retirement>();
+        retirement->reads=p.held;
+        retirement->leases=std::move(p.leases);
+        auto state=p.routeState;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+#if __has_feature(thread_sanitizer)
+            __tsan_acquire((__bridge void*)finished);
+#endif
+            bool success=finished.status==MTLCommandBufferStatusCompleted;
+            if (segFirst && !success) {
+                std::lock_guard hold(state->lock);
+                state->recordFailure(segFirst,segLast,finished.error
+                    ? finished.error.localizedDescription.UTF8String
+                    : "GPU command buffer failed before signaling route event");
+            }
+            retirement->complete(success);
+        }];
         auto committed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9;
-        p.ctx.commitCommand((__bridge void*)cmd);
-        p.flight.push_back({cmd,p.encoded,p.held.size(),committed});
-        p.encoded=p.held.size();
+        try {
+#if __has_feature(thread_sanitizer)
+            // Metal runs the block on an uninstrumented driver queue.
+            __tsan_release((__bridge void*)cmd);
+#endif
+            p.ctx.commitCommand((__bridge void*)cmd);
+        } catch (...) {
+            // A suspended gate can leave the uncommitted buffer autoreleased.
+            retirement->leases.clear();
+            retirement->reads.clear();
+            throw;
+        }
+        p.flight.push_back({cmd,std::move(retirement),committed});
         p.cmd=nil;
+        p.cmdFirstRouteSeq=0;
         for (auto f:fences) ++f->last;
     }
+    // Keep the fences alive until their new values are published and unlocked.
+    p.held.clear();
     ++p.count;
+}
+
+uint64_t Kernels::signalEvent() {
+    Encoding guard{*this};
+    auto& p=*impl_;
+    p.command();
+    p.end();
+    check(p.routeSeq!=UINT64_MAX,"route event overflow");
+    const uint64_t seq=++p.routeSeq;
+    if (!p.cmdFirstRouteSeq) p.cmdFirstRouteSeq=seq;
+    [p.cmd encodeSignalEvent:p.routeEvent value:seq];
+    return seq;
+}
+
+void Kernels::waitEvent(uint64_t value) {
+    if (!value) return;
+    auto& p=*impl_;
+    check(value<=p.routeSeq,"route event value was never signaled");
+    if (p.cmd && p.cmdFirstRouteSeq && value>=p.cmdFirstRouteSeq) flush();
+    // Wait directly on the GPU timeline. Only a failed command can retire
+    // without advancing it, so periodically recheck the recorded failures.
+    for (;;) {
+        {
+            std::lock_guard hold(p.routeState->lock);
+            if (auto fail=p.routeState->findFailure(value)) throw std::runtime_error(fail->error);
+        }
+        if ([p.routeEvent waitUntilSignaledValue:value timeoutMS:5]) return;
+    }
 }
 
 double Kernels::submit() {
@@ -538,12 +655,8 @@ double Kernels::submit() {
     for (auto& seg:p.flight) {
         auto cmd=seg.cmd;
         if (cmd.status!=MTLCommandBufferStatusCompleted) require(nil,cmd.error,"Qwen4 GPU execution");
-        double ready=0;
-        for (size_t j=seg.first;j<seg.last;++j) {
-            const auto& r=p.held[j];
-            r->checkPublished();
-            ready=std::max(ready,r->readySeconds);
-        }
+        if (seg.retirement->failure) std::rethrow_exception(seg.retirement->failure);
+        const double ready=seg.retirement->ready;
         // An initial wait can precede GPUStartTime. Attribute the producer
         // tail after commit and the previous command to I/O. This bounds
         // stall from above when a mixed command does hot work first.
@@ -555,6 +668,13 @@ double Kernels::submit() {
         previous=end;
     }
     p.flight.clear();
+#ifdef Q4IOS_TESTING
+    if (test::onExpert) for (const auto& plan:p.pinnedProbes) {
+        const auto& pr=plan.result();
+        for (uint32_t j=0;j<pr.hotCount;++j) test::onExpert(pr.hotIds[j]);
+        if (plan.includeShared) test::onExpert(plan.dims.experts);
+    }
+#endif
     for (const auto& [hashed,gathered]:p.pleChecks)
         check(std::equal(gathered.begin(),gathered.end(),hashed.data<uint64_t>()),
               "GPU n-grams disagree with the staged PLE records");
@@ -611,6 +731,24 @@ View Kernels::argmax(View logits, uint32_t vocab, std::span<const uint32_t> hist
                {vocab,chunks,words,0});
     impl_->run(impl_->argmax_finish,groups(b),{parts,ids},{vocab,chunks});
     return ids;
+}
+
+View Kernels::argmaxShortlist(View logits, View vocabIds, uint32_t count, View out) {
+    Encoding guard{*this};
+    check(count && count<=248320,"argmaxShortlist count");
+    need(logits,size_t(count)*4);
+    need(vocabIds,size_t(count)*4);
+    if (out.bytes) need(out,4);
+    else out=impl_->reserve(4);
+    if (count<=4096) {
+        impl_->run(impl_->argmax_shortlist,groups(1,1,256),{logits,vocabIds,out},{count});
+    } else {
+        uint32_t chunks=(count+511u)/512u;
+        auto parts=impl_->reserve(8*size_t(chunks));
+        impl_->run(impl_->argmax_shortlist_part,groups(chunks),{logits,vocabIds,parts},{count});
+        impl_->run(impl_->argmax_finish,groups(1),{parts,out},{count,chunks});
+    }
+    return out;
 }
 
 void Kernels::linear(const Matrix& w, View x, View y, uint32_t batch, Epilogue op,
@@ -754,6 +892,42 @@ void Kernels::embedding(const Matrix& w, View ids, View out, uint32_t batch, uin
     need(w.data,size_t(w.rows)*rowBytes(w.codec,w.cols));
     need(ids,batch*4); need(out,batch*w.cols*4);
     impl_->run(impl_->token_embedding,{w.cols,batch},{w.data,ids,out},{w.cols,codec(w),first,w.rows});
+}
+void Kernels::embeddingFromDeviceId(const Matrix& w, View deviceId, View out,
+                                    View validOut, uint32_t stepIdx,
+                                    uint32_t first, uint32_t vocab,
+                                    View prevValid, uint32_t prevIdx) {
+    Encoding guard{*this};
+    const uint32_t totalVocab=vocab ? vocab : first+w.rows;
+    check(w.rows && w.cols && first<=totalVocab && w.rows<=totalVocab-first,
+          "device embedding geometry");
+    need(w.data,size_t(w.rows)*rowBytes(w.codec,w.cols));
+    need(deviceId,4);
+    need(out,size_t(w.cols)*4);
+    need(validOut,(size_t(stepIdx)+1)*4);
+    const bool hasPrev=prevValid.bytes!=0;
+    if (hasPrev) need(prevValid,(size_t(prevIdx)+1)*4);
+    impl_->run(impl_->embed_from_device_id,groups(1,1,256),
+               {w.data,deviceId,hasPrev ? prevValid : validOut,validOut,out},
+               {w.cols,codec(w),first,w.rows,totalVocab,stepIdx,prevIdx,uint32_t(hasPrev)});
+}
+void Kernels::embeddingCachedFromDeviceId(View cacheData, Codec c, uint32_t numSlots, uint32_t h,
+                                          View hashTable, uint32_t tableSize,
+                                          View deviceId, View out,
+                                          View validOut, uint32_t stepIdx,
+                                          View prevValid, uint32_t prevIdx) {
+    Encoding guard{*this};
+    check(h && numSlots && tableSize && (tableSize&(tableSize-1))==0,"cached embedding geometry");
+    need(cacheData,size_t(numSlots)*rowBytes(c,h));
+    need(hashTable,size_t(tableSize)*sizeof(EmbedHashEntry));
+    need(deviceId,4);
+    need(out,size_t(h)*4);
+    need(validOut,(size_t(stepIdx)+1)*4);
+    const bool hasPrev=prevValid.bytes!=0;
+    if (hasPrev) need(prevValid,(size_t(prevIdx)+1)*4);
+    impl_->run(impl_->embed_cache_from_device_id,groups(1,1,256),
+               {cacheData,hashTable,deviceId,hasPrev ? prevValid : validOut,validOut,out},
+               {h,uint32_t(c),tableSize-1,numSlots,stepIdx,prevIdx,uint32_t(hasPrev),0u});
 }
 void Kernels::rmsnorm(const Matrix& w, View x, View y, uint32_t width, View gate) {
     Encoding guard{*this};
@@ -958,6 +1132,98 @@ void Kernels::expert_wave(std::span<const ExpertBinding> bindings, Codec c, cons
     if (test::onExpert) for (const auto& e:bindings) test::onExpert(e.id);
 #endif
 }
+
+HotWavePlan Kernels::probeHotExperts(View hotLayerTable, View routeIds, uint32_t batch,
+                                     const Dimensions& d, Codec routedCodec, bool includeShared,
+                                     bool pinnedLayer) {
+    Encoding guard{*this};
+    batchSize(batch);
+    check(d.experts && d.experts<=256,"hot probe expert count");
+    check(d.h && d.h<=8192 && d.h%4==0 && d.intermediate && d.intermediate<=8192 &&
+          d.intermediate%4==0,"hot probe dimensions");
+    (void)rowBytes(routedCodec,d.h);
+    (void)rowBytes(routedCodec,d.intermediate);
+    const uint32_t n=d.experts+uint32_t(includeShared);
+    check(hotLayerTable.offset%8==0,"unaligned hot expert table");
+    need(hotLayerTable,size_t(n)*sizeof(HotExpertSlot));
+    need(routeIds,size_t(batch)*32);
+    auto& p=*impl_;
+    auto probe=p.reserve(sizeof(ProbeResult));
+    if (batch>=4) {
+        const uint32_t cap1=std::min(n,8*batch+1);
+        const uint32_t cap2=std::min(4*n,5*batch+1);
+        auto map=p.reserve(64+16*size_t(cap1+cap2));
+        const uint32_t gSimds=d.intermediate<=512 ? 2u : 4u, dSimds=d.h<=512 ? 2u : 4u;
+        const uint32_t gGroups=(d.intermediate+(gSimds*2u)-1)/(gSimds*2u);
+        const uint32_t dGroups=(d.h+(dSimds*4u)-1)/(dSimds*4u);
+        p.run(p.moe_probe_hot_bucketed,groups(1),{hotLayerTable,routeIds,map,probe,p.routeCounters},
+              {batch,d.experts,uint32_t(includeShared),cap1,gGroups,dGroups,gGroups,dGroups,
+               uint32_t(pinnedLayer),0u,0u,0u});
+        return {probe,hotLayerTable,map,d,routedCodec,batch,cap1,cap2,includeShared};
+    }
+    const uint32_t cap1=std::min(n,8*batch+1);
+    auto map=p.reserve(32+16*size_t(cap1));
+    p.run(p.moe_probe_hot,groups(1),{hotLayerTable,routeIds,map,probe,p.routeCounters},
+          {batch,d.experts,uint32_t(includeShared),MatGrid(d.intermediate,batch,true).groupsX,
+           MatGrid(d.h,batch,false).groupsX,uint32_t(pinnedLayer),0u,0u});
+    return {probe,hotLayerTable,map,d,routedCodec,batch,cap1,0u,includeShared};
+}
+
+void Kernels::dispatchHotWave(const HotWavePlan& plan, View x, ExpertWork work,
+                              std::span<const MetalBuffer> resources) {
+    Encoding guard{*this};
+    batchSize(plan.batch);
+    const uint32_t h=plan.dims.h, i=plan.dims.intermediate, b=plan.batch;
+    const uint32_t n=plan.dims.experts+uint32_t(plan.includeShared);
+    check(h && h<=8192 && h%4==0 && i && i<=8192 && i%4==0 && plan.dims.experts &&
+          plan.dims.experts<=256,"hot wave dimensions");
+    check(x.offset%16==0 && work.hidden.offset%16==0 && plan.table.offset%8==0,"unaligned hot wave");
+    need(x,size_t(b)*h*4);
+    need(work.hidden,size_t(b)*i*9*4);
+    need(work.branches,size_t(b)*h*9*4);
+    need(plan.table,size_t(n)*sizeof(HotExpertSlot));
+    auto& p=*impl_;
+    p.encoder();
+    __unsafe_unretained id<MTLResource> chunk[64];
+    NSUInteger nChunk=0;
+    __unsafe_unretained id<MTLBuffer> prev=nil;
+    for (const auto& buf:resources) {
+        check(buf.impl_!=nullptr,"empty hot expert resource buffer");
+        auto native=(__bridge id<MTLBuffer>)buf.native();
+        if (native==prev) continue;
+        prev=native;
+        chunk[nChunk++]=native;
+        if (nChunk==std::size(chunk)) {
+            [p.enc useResources:chunk count:nChunk usage:MTLResourceUsageRead];
+            nChunk=0;
+        }
+    }
+    if (nChunk) [p.enc useResources:chunk count:nChunk usage:MTLResourceUsageRead];
+    if (b>=4) {
+        need(plan.map,64+16*size_t(plan.cap1+plan.cap2));
+        auto slots1=plan.map.sub(64,16*size_t(plan.cap1));
+        auto slots2=plan.map.sub(64+16*size_t(plan.cap1),16*size_t(plan.cap2));
+        const uint32_t gSimds=i<=512 ? 2u : 4u, dSimds=h<=512 ? 2u : 4u;
+        const uint32_t gGroups=(i+(gSimds*2u)-1)/(gSimds*2u);
+        const uint32_t dGroups=(h+(dSimds*4u)-1)/(dSimds*4u);
+        p.run(p.compactMoe(false,false,uint32_t(plan.codec)),groups(gGroups,1,32*gSimds),
+              {x,work.hidden,plan.table,slots1},{h,i,i,0,b,1},0,plan.map.sub(0,16));
+        p.run(p.compactMoe(false,true,uint32_t(plan.codec)),groups(gGroups,1,32*gSimds),
+              {x,work.hidden,plan.table,slots2},{h,i,i,0,b,1},0,plan.map.sub(32,16));
+        p.run(p.compactMoe(true,false,uint32_t(plan.codec)),groups(dGroups,1,32*dSimds),
+              {work.hidden,work.branches,plan.table,slots1},{i,h,h,0,b,2},0,plan.map.sub(16,16));
+        p.run(p.compactMoe(true,true,uint32_t(plan.codec)),groups(dGroups,1,32*dSimds),
+              {work.hidden,work.branches,plan.table,slots2},{i,h,h,0,b,2},0,plan.map.sub(48,16));
+    } else {
+        need(plan.map,32+16*size_t(plan.cap1));
+        auto slots=plan.map.sub(32,16*size_t(plan.cap1));
+        MatGrid gGrid(i,b,true), dGrid(h,b,false);
+        p.run(p.matrix(1,uint32_t(plan.codec),b,gGrid.per),groups(gGrid.groupsX,1,32*gGrid.simds),
+              {plan.table,x,work.hidden,plan.table,slots},{h,i,i,0,b,1},0,plan.map.sub(0,16));
+        p.run(p.matrix(2,uint32_t(plan.codec),b,dGrid.per),groups(dGrid.groupsX,1,32*dGrid.simds),
+              {plan.table,work.hidden,work.branches,plan.table,slots},{i,h,h,0,b,2},0,plan.map.sub(16,16));
+    }
+}
 void Kernels::moe_fused_experts_swiglu(ExpertWork w, Routes r, View gate, ExpertOutput out,
                                       uint32_t b, uint32_t h, bool needDebugOutputs) {
     Encoding guard{*this};
@@ -1155,8 +1421,12 @@ View Cache::journal(Kernels& gpu, View v, uint32_t b, bool seed) {
     auto input=live(v);
     auto rows=gpu.impl_->reserve(input.bytes*b);
     if (seed) gpu.copy(input,rows.sub(0,input.bytes));
-    journals_.push_back({rows,working(v)});
+    journals_.push_back({rows,working(v),b});
     return rows;
+}
+
+void Cache::commitJournals(Kernels& gpu, uint32_t kept) {
+    for (auto& [rows,out,width]:journals_) gpu.copy(rows.sub((kept%width)*out.bytes,out.bytes),out);
 }
 
 void Cache::recurrence(Kernels& gpu, uint32_t layer, const StepInputs& in, StepWork w,
@@ -1179,8 +1449,10 @@ View Cache::crop(Kernels& gpu, uint32_t kept) {
     Encoding guard{gpu};
     check(!draft_ && batch_ && kept<=batch_,"invalid verification crop");
     const auto past=length_-batch_;
-    if (kept<batch_) slot_=activeWidth()-1-slot_; // return to the immutable base
-    if (kept && (kept<batch_ || activeWidth()==1)) {
+    const auto originalBatch=steps_.front().writtenBatch;
+    const bool replay=kept<originalBatch || activeWidth()==1;
+    if (replay) slot_=activeWidth()-1-slot_; // return to the immutable base
+    if (kept && replay) {
         // Only one layer of scratch is needed. A suffix-only trial on a
         // one-slot model also replays a full acceptance into its live slot.
         const size_t heads=kept*32*dims_.indexDim(), scalars=kept*32;
@@ -1191,9 +1463,10 @@ View Cache::crop(Kernels& gpu, uint32_t kept) {
             return v;
         };
         StepWork work{part(2*heads),part(heads),part(heads),part(heads),part(scalars),part(scalars),part(heads)};
-        for (uint32_t i=0;i<gdn_.size();++i) if (gdn_[i].ssm.bytes)
-            recurrence(gpu,i,steps_[i],work,kept,past,{working(gdn_[i].ring),working(gdn_[i].ssm)});
-        for (auto& [rows,out]:journals_) gpu.copy(rows.sub((kept%batch_)*out.bytes,out.bytes),out);
+        for (uint32_t i=0;i<gdn_.size();++i)
+            if (gdn_[i].ssm.bytes && (activeWidth()==1 || kept<steps_[i].writtenBatch))
+                recurrence(gpu,i,steps_[i],work,kept,past,{working(gdn_[i].ring),working(gdn_[i].ssm)});
+        if (kept<batch_ || activeWidth()==1) commitJournals(gpu,kept);
         slot_=activeWidth()-1-slot_;
     }
     if (kept) restoredSsm_.clear();
@@ -1230,7 +1503,27 @@ struct Decoder::Mixer {
     Projection down, up, injection;
 };
 struct Decoder::Parameters {
+    // Attribute a forecast to its destination. The next router still decides
+    // every demand read. Sample an unprofitable layer every eighth visit.
+    struct Forecast {
+        float cold=.25f, useful=.5f;
+        uint32_t visits=0;
+        uint64_t joined=0;
+        size_t issued=0;
+        bool due() {
+            ++visits;
+            return (cold>=.04f && useful>=1.f/3) || visits%8==0;
+        }
+        void observe(uint32_t coldCount, uint32_t uniqueCount, uint64_t totalUseful) {
+            if (uniqueCount) cold+=(float(coldCount)/uniqueCount-cold)/8;
+            if (issued) {
+                useful+=(float(totalUseful-joined)/issued-useful)/8;
+                issued=0;
+            }
+        }
+    };
     struct Layer {
+        Forecast forecast;
         std::string prefix;
         Mixer attention, mlp;
         struct {
@@ -1260,7 +1553,7 @@ Decoder::Decoder(Kernels& g, Arena& a, const ModelFiles& f, const ResidentCoreLo
                  ExpertStreamer& experts, PleStreamer& ple, Trace* trace, RouteStats* stats)
     : gpu_(g),arena_(a),files_(f),core_(core),experts_(experts),ple_(ple),trace_(trace),stats_(stats),
       d_(Dimensions::from(f.header(Role::Core))),params_(std::make_unique<Parameters>()) {
-    hot_.reserve(d_.experts+1);
+    hot_.reserve(8*16+1);
     cold_.reserve(8*16);
     auto& w=*params_;
     const std::string embedding=std::string(base)+"embed_tokens.weight";
@@ -1302,6 +1595,8 @@ Decoder::Decoder(Kernels& g, Arena& a, const ModelFiles& f, const ResidentCoreLo
         check(gate.codec==up.codec && gate.codec==down.codec,"inconsistent shared expert codecs");
         l.sharedCodec=gate.codec;
         l.shared={d_.experts,gate.data,up.data,down.data,{}};
+        if (l.sharedCodec==f.header(Role::Routed).codec)
+            experts_.setSharedExpert(i,gate.data,up.data,down.data);
     }
     auto p=w.layers[pleLayer].prefix+"ple.", hp=p+"ple_embedding.";
     w.ple={weight(hp+"ngram_heads_vocab_sizes"),weight(hp+"ngram_heads_offsets"),
@@ -1368,14 +1663,17 @@ View Decoder::projectRows(View lastStreams, std::span<const uint32_t> rowIds) {
           "candidate projection dimensions");
     for (auto id:rowIds) check(id<head.rows,"candidate ID out of range");
     auto x=mhc_pre_mix(params_->targetMix,lastStreams,false).input;
-    auto y=arena_.floats(rowIds.size());
-    auto ids=gpu_.upload(rowIds.data(),rowIds.size_bytes());
+    if (stats_) ++stats_->heads;
+    return headRows(x,gpu_.upload(rowIds.data(),rowIds.size_bytes()));
+}
+View Decoder::headRows(View x, View ids) {
+    const uint32_t count=rows(ids,1);
+    auto y=arena_.floats(count);
     uint32_t first=0;
-    for (const auto& w:head.parts) {
-        gpu_.linearRows(w,x,y,ids,uint32_t(rowIds.size()),first);
+    for (const auto& w:params_->head.parts) {
+        gpu_.linearRows(w,x,y,ids,count,first);
         first+=w.rows;
     }
-    if (stats_) ++stats_->heads;
     return y;
 }
 View Decoder::project(const Projection& proj, View x, uint32_t b, Epilogue op, View dst) {
@@ -1472,6 +1770,12 @@ View Decoder::gated_deltanet_prefill(uint32_t layer, View x, Cache& state, bool 
     const auto& w=params_->layers.at(layer).gdn;
     Cache::StepInputs local;
     auto& in=save ? state.steps_[layer] : local;
+    in.writtenBatch=b;
+    if (save) {
+        in.qkv=in.qkv.sub(0,b*d_.wide()*4);
+        in.a=in.a.sub(0,b*32*4);
+        in.beta=in.beta.sub(0,b*32*4);
+    }
     auto qkvZ=projectMulti({{&w.qkv,Epilogue::Linear,in.qkv},{&w.z,Epilogue::Linear,{}}},x,b);
     in.qkv=qkvZ[0];
     auto z=qkvZ[1];
@@ -1636,14 +1940,35 @@ View Decoder::inject(View streams, std::span<const uint32_t> ids, Cache& state, 
     return out;
 }
 
-View Decoder::moe(uint32_t layer, View x) {
+uint32_t SpecBudget::prefix(const uint32_t* ids, const HotExpertSlot* table, uint32_t batch) {
+    std::array<bool,256> seen{};
+    uint32_t cold=0, keep=1, charge=0;
+    for (uint32_t row=0;row<batch;++row) {
+        for (unsigned i=0;i<8;++i) {
+            auto e=*ids++;
+            if (row && !seen[e] && !table[e].gate) ++cold;
+            seen[e]=true;
+        }
+        if (used+cold<=limit) {
+            keep=row+1;
+            charge=cold;
+        }
+    }
+    used+=charge;
+    saved+=cold-charge;
+    return keep;
+}
+
+View Decoder::moe(uint32_t layer, View x, SpecBudget* budget) {
     Encoding guard{gpu_};
-    const auto& l=params_->layers.at(layer);
+    auto& l=params_->layers.at(layer);
     uint32_t b=rows(x,d_.h);
     batchSize(b);
     const auto& h=files_.header(Role::Routed);
-    auto pinned=experts_.pinnedLayer(layer);
-    const bool wantForecast=pinned.empty() && stats_ && stats_->prefetch && layer+1<d_.layers;
+    auto hot=experts_.snapshotLayer(layer);
+    const bool includeShared=l.sharedCodec==h.codec;
+    const bool prefetch=!hot.fullyPinned && stats_ && stats_->prefetch && layer<d_.layers;
+    const bool wantForecast=prefetch && layer+1<d_.layers && params_->layers[layer+1].forecast.due();
     const uint32_t forecastRows=std::min(b,4u);
     View logits, gate, predicted;
     if (wantForecast && forecastRows==b) {
@@ -1670,76 +1995,140 @@ View Decoder::moe(uint32_t layer, View x) {
         gpu_.moe_router_topk8(predicted,forecast,forecastRows,d_.experts);
         ++stats_->forecasts;
     }
-    auto& hotBindings=hot_;
-    auto& coldBindings=cold_;
-    struct Release {
-        std::vector<ExpertBinding>& hot;
-        std::vector<ExpertBinding>& cold;
-        ~Release() { hot.clear(); cold.clear(); }
-    } release{hotBindings,coldBindings};
-    std::array<uint32_t,128> remaining;
-    size_t pending=0;
     bool pipeline=false;
-    const auto limit=experts_.slotCount();
-    auto bind=[&](uint32_t id, const ReadTicket& ticket) {
-        auto& wave=ticket.pinned() ? hotBindings : coldBindings;
-        wave.push_back(gpu_.expert(ticket,h,id));
-    };
-    auto dispatch=[&] {
-        if (!hotBindings.empty()) gpu_.expert_wave(hotBindings,h.codec,d_,x,r,work,b,!pinned.empty());
-        if (!coldBindings.empty()) {
-            const bool mixed=stats_ && stats_->segmented && !hotBindings.empty();
-            // A large prefill wave can overlap a full staging ring of reads.
-            if (mixed && b>3) gpu_.flush();
-            gpu_.expert_wave(coldBindings,h.codec,d_,x,r,work,b);
-            // On a mixed decode layer issue the tail while the host encodes
-            // the next layer. Coalesce cache hits with the next router.
-            if (mixed && b<=3 && layer+1<d_.layers) {
-                pipeline=std::any_of(coldBindings.begin(),coldBindings.end(),
-                                     [](const auto& e) { return !e.ticket.ready(); });
+    if (hot.fullyPinned || b==1) {
+        auto plan=gpu_.probeHotExperts(hot.layerTable,r.ids,b,d_,h.codec,includeShared,hot.fullyPinned);
+        auto seq=hot.fullyPinned ? 0 : gpu_.signalEvent();
+        gpu_.dispatchHotWave(plan,x,work,hot.resources);
+        gpu_.impl_->leases.push_back(hot.lease);
+        if (hot.fullyPinned) {
+            if (!includeShared) gpu_.expert_wave({&l.shared,1},l.sharedCodec,d_,x,r,work,b);
+#ifdef Q4IOS_TESTING
+            if (test::onExpert) gpu_.impl_->pinnedProbes.push_back(plan);
+#endif
+        } else {
+            gpu_.flush();
+            gpu_.waitEvent(seq);
+            const auto& pr=plan.result();
+            experts_.recordHotHits(layer,{pr.hotIds,pr.hotCount});
+            if (stats_) {
+                stats_->records+=pr.uniqueCount;
+                stats_->hot+=pr.hotCount;
+                stats_->coldLayers+=pr.coldCount>0;
+            }
+            // The command owns the table until both indirect projections retire.
+            hot.lease.reset();
+            const auto limit=experts_.slotCount();
+            struct Release {
+                std::vector<ExpertBinding>& wave;
+                ~Release() { wave.clear(); }
+            } release{cold_};
+            auto request=[&](uint32_t start) {
+                for (auto j=start;j<std::min(pr.coldCount,start+limit);++j) {
+                    auto id=pr.coldIds[j];
+                    cold_.push_back(gpu_.expert(experts_.request(layer,id),h,id));
+                }
+            };
+            if (pr.coldCount) request(0);
+#ifdef Q4IOS_TESTING
+            if (test::onExpert) {
+                for (uint32_t j=0;j<pr.hotCount;++j) test::onExpert(pr.hotIds[j]);
+                if (includeShared) test::onExpert(d_.experts);
+            }
+#endif
+            if (!includeShared) gpu_.expert_wave({&l.shared,1},l.sharedCodec,d_,x,r,work,b);
+            for (uint32_t at=0;at<pr.coldCount;at+=limit) {
+                if (at) {
+                    gpu_.flush();
+                    request(at);
+                }
+                gpu_.expert_wave(cold_,h.codec,d_,x,r,work,b);
+                if (stats_ && stats_->segmented && pr.hotCount && b<=3 && layer+1<d_.layers)
+                    pipeline=std::any_of(cold_.begin(),cold_.end(),[](const auto& e) { return !e.ticket.ready(); });
+                cold_.clear();
+            }
+            if (prefetch) {
+                auto useful=experts_.stats().useful;
+                if (!wantForecast && l.forecast.issued) experts_.discardPrefetch();
+                l.forecast.observe(pr.coldCount,pr.uniqueCount,useful);
+                if (wantForecast) params_->layers[layer+1].forecast.joined=useful;
             }
         }
-        // Kernels holds the tickets through retirement. Drop our copies
-        // before submitting and requesting another ring's worth of reads.
-        hotBindings.clear();
-        coldBindings.clear();
-    };
-    if (pinned.empty()) {
-        // Start all reads that fit before encoding either resident branch.
-        // When the ring fills, still collect hot IDs later in the route list.
+    } else {
+        auto& hotBindings=hot_;
+        auto& coldBindings=cold_;
+        struct Release {
+            std::vector<ExpertBinding>& hot;
+            std::vector<ExpertBinding>& cold;
+            ~Release() { hot.clear(); cold.clear(); }
+        } release{hotBindings,coldBindings};
+        std::array<uint32_t,128> remaining;
+        size_t pending=0;
+        const auto limit=experts_.slotCount();
+        auto bind=[&](uint32_t id, const ReadTicket& ticket) {
+            auto& wave=ticket.pinned() ? hotBindings : coldBindings;
+            wave.push_back(gpu_.expert(ticket,h,id));
+        };
+        auto dispatch=[&] {
+            if (!hotBindings.empty()) gpu_.expert_wave(hotBindings,h.codec,d_,x,r,work,b,false);
+            if (!coldBindings.empty()) {
+                const bool mixed=stats_ && stats_->segmented && !hotBindings.empty();
+                if (mixed && b>3) gpu_.flush();
+                gpu_.expert_wave(coldBindings,h.codec,d_,x,r,work,b);
+                if (mixed && b<=3 && layer+1<d_.layers) {
+                    pipeline=std::any_of(coldBindings.begin(),coldBindings.end(),
+                                         [](const auto& e) { return !e.ticket.ready(); });
+                }
+            }
+            hotBindings.clear();
+            coldBindings.clear();
+        };
         gpu_.submit();
         auto ids=r.ids.data<uint32_t>();
-        std::array<uint32_t,128> storage;
-        std::span<uint32_t> selected(ids,8*b);
-        if (b>1) {
-            std::copy_n(ids,8*b,storage.begin());
-            selected={storage.data(),8*b};
-            std::sort(selected.begin(),selected.end());
-            selected=selected.first(std::unique(selected.begin(),selected.end())-selected.begin());
+        if (budget && budget->limit) {
+            b=budget->prefix(ids,hot.layerTable.data<HotExpertSlot>(),b);
+#ifdef Q4IOS_TESTING
+            if (test::forceVerifyWidth) b=std::clamp(test::forceVerifyWidth(layer,b),1u,b);
+#endif
+            x=x.sub(0,b*d_.h*4);
+            r={r.ids.sub(0,b*32),r.weights.sub(0,b*32)};
+            gate=gate.sub(0,b*4);
         }
+        hot.lease.reset();
+        std::array<uint32_t,128> storage;
+        std::copy_n(ids,8*b,storage.begin());
+        std::span<uint32_t> selected(storage.data(),8*b);
+        std::sort(selected.begin(),selected.end());
+        selected=selected.first(std::unique(selected.begin(),selected.end())-selected.begin());
         for (auto e:selected) {
             auto ticket=coldBindings.size()<limit ? experts_.request(layer,e) : experts_.tryPinned(layer,e);
             if (!ticket.size()) remaining[pending++]=e;
             else bind(e,ticket);
         }
+        const uint32_t hotCount=uint32_t(hotBindings.size());
+        const uint32_t coldCount=uint32_t(selected.size())-hotCount;
         if (stats_) {
             stats_->records+=selected.size();
-            stats_->hot+=hotBindings.size();
-            stats_->coldLayers+=!coldBindings.empty();
+            stats_->hot+=hotCount;
+            stats_->coldLayers+=coldCount>0;
         }
-    } else {
-        for (uint32_t e=0;e<d_.experts;++e) bind(e,pinned[e]);
-    }
-    if (l.sharedCodec==h.codec && !hotBindings.empty()) hotBindings.push_back(l.shared);
-    else gpu_.expert_wave({&l.shared,1},l.sharedCodec,d_,x,r,work,b);
-    dispatch();
-    for (size_t at=0;at<pending;at+=limit) {
-        gpu_.submit();
-        for (size_t j=at;j<std::min(pending,at+limit);++j) {
-            auto e=remaining[j];
-            bind(e,experts_.request(layer,e));
-        }
+        if (includeShared && !hotBindings.empty()) hotBindings.push_back(l.shared);
+        else gpu_.expert_wave({&l.shared,1},l.sharedCodec,d_,x,r,work,b);
         dispatch();
+        for (size_t at=0;at<pending;at+=limit) {
+            gpu_.submit();
+            for (size_t j=at;j<std::min(pending,at+limit);++j) {
+                auto e=remaining[j];
+                bind(e,experts_.request(layer,e));
+            }
+            dispatch();
+        }
+        if (prefetch) {
+            auto useful=experts_.stats().useful;
+            if (!wantForecast && l.forecast.issued) experts_.discardPrefetch();
+            l.forecast.observe(coldCount,uint32_t(selected.size()),useful);
+            if (wantForecast) params_->layers[layer+1].forecast.joined=useful;
+        }
     }
     ExpertOutput out{{},{},arena_.floats(b*d_.h)};
     if (trace_) {
@@ -1755,9 +2144,9 @@ View Decoder::moe(uint32_t layer, View x) {
         size_t count=0;
         constexpr float meanWeight=1.f/8;
         for (uint32_t k=0;k<8;++k)
-            for (uint32_t row=0;row<forecastRows;++row)
+            for (uint32_t row=0;row<std::min(b,forecastRows);++row)
                 if (weights[row*8+k]>=meanWeight) ranked[count++]=ids[row*8+k];
-        experts_.prefetchNext(layer,{ranked.data(),count});
+        params_->layers[layer+1].forecast.issued=experts_.prefetchNext(layer,{ranked.data(),count});
     }
     if (trace_) {
         auto p=l.prefix+"mlp.";
@@ -1767,7 +2156,7 @@ View Decoder::moe(uint32_t layer, View x) {
     return out.output;
 }
 
-void Decoder::block(uint32_t layer, View x, View pos, Cache& cache, bool save, View out) {
+View Decoder::block(uint32_t layer, View x, View pos, Cache& cache, bool save, View out, SpecBudget* budget) {
     const auto& l=params_->layers[layer];
     auto a=mhc_pre_mix(l.attention,x);
     auto y=(cache.draft_ || layer%4==3) ?
@@ -1778,15 +2167,19 @@ void Decoder::block(uint32_t layer, View x, View pos, Cache& cache, bool save, V
     gpu_.mhc_post_norm(x,y,a.inject,gamma,post,n,d_.h);
     if (trace_) record(l.prefix+"after_attention",post);
     auto f=mixNormalized(l.mlp,n,true);
-    gpu_.mhc_post_inject(post,moe(layer,f.input),f.inject,out,d_.h);
+    auto branch=moe(layer,f.input,budget);
+    if (out.bytes!=4*branch.bytes) out=out.sub(0,4*branch.bytes);
+    gpu_.mhc_post_inject(post,branch,f.inject,out,d_.h);
     if (trace_) record(l.prefix+"streams",out);
+    return out;
 }
 
 Output Decoder::target(Cache& c, std::span<const uint32_t> ids,
-                       std::span<const Position> pos, bool journal, std::span<const VisualScatter> visual) {
+                       std::span<const Position> pos, bool journal, std::span<const VisualScatter> visual,
+                       SpecBudget* budget) {
     Encoding guard{gpu_};
     check(!c.draft_,"target requires target cache");
-    return forward(c,ids,pos,{},journal,Head::All,visual);
+    return forward(c,ids,pos,{},journal,Head::All,visual,nullptr,journal ? budget : nullptr);
 }
 Output Decoder::prefill(Cache& c, std::span<const uint32_t> ids, bool last,
                         std::span<const Position> pos, std::span<const VisualScatter> visual) {
@@ -1801,20 +2194,32 @@ void Decoder::rebase(Cache& c, std::span<const uint32_t> ids, View previous,
     forward(c,ids,pos,previous,false,Head::DraftKV,visual);
 }
 Output Decoder::mtp(Cache& c, std::span<const uint32_t> following, View previous,
-                    std::span<const Position> pos, std::span<const VisualScatter> visual) {
+                    std::span<const Position> pos, std::span<const VisualScatter> visual, View shortlistIds) {
     Encoding guard{gpu_};
-    check(c.draft_ && rows(previous,d_.wide())==following.size(),"MTP pair shape");
-    return forward(c,following,pos,previous,false,Head::All,visual);
+    check(c.draft_ && rows(previous,d_.wide())==following.size() &&
+          (!shortlistIds.bytes || following.size()==1),"MTP pair shape");
+    return forward(c,following,pos,previous,false,Head::All,visual,nullptr,nullptr,shortlistIds);
+}
+Output Decoder::mtpFromDeviceId(Cache& c, View id, View previous, View valid, uint32_t step, View shortlistIds) {
+    Encoding guard{gpu_};
+    check(c.draft_ && rows(previous,d_.wide())==1 && step,"MTP device pair shape");
+    DeviceToken token{id,valid,step};
+    return forward(c,{},{},previous,false,Head::All,{},&token,nullptr,shortlistIds);
+}
+void Decoder::warmEmbedding(uint32_t id) const {
+    core_.warmEmbeddings({&id,1});
 }
 Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const Position> positions,
-                        View previous, bool journal, Head head, std::span<const VisualScatter> visual) {
+                        View previous, bool journal, Head head, std::span<const VisualScatter> visual,
+                        const DeviceToken* token, SpecBudget* budget, View shortlistIds) {
     Encoding guard{gpu_};
-    check(!ids.empty() && ids.size()<=16 && (positions.empty() || positions.size()==ids.size()) &&
-          c.dims_.h==d_.h && ids.size()<=c.capacity_-c.length_ &&
+    const size_t count=token ? 1 : ids.size();
+    check(count && count<=16 && (positions.empty() || positions.size()==count) &&
+          c.dims_.h==d_.h && count<=c.capacity_-c.length_ &&
           (!journal || !c.draft_),"forward shape or capacity");
     // Continuing without an explicit crop accepts the whole previous batch.
     if (c.batch_) c.crop(gpu_,c.batch_);
-    auto b=uint32_t(ids.size());
+    auto b=uint32_t(count);
     if (stats_) {
         if (head==Head::DraftKV) {
             ++stats_->rebases;
@@ -1835,7 +2240,7 @@ Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const
     }
     Position text[16];
     for (uint32_t i=0;i<b;++i) {
-        check(ids[i]<d_.vocab,"token outside vocabulary");
+        if (!token) check(ids[i]<d_.vocab,"token outside vocabulary");
         if (positions.empty()) {
             int64_t t=int64_t(c.length_)+int64_t(i)+int64_t(c.ropeDelta_);
             check(t>=0 && t<=UINT32_MAX,"M-RoPE position out of range");
@@ -1869,7 +2274,12 @@ Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const
     size_t mark=arena_.mark();
     auto emb=arena_.floats(b*d_.h);
     const auto& w=*params_;
-    if (auto stride=core_.embedRowBytes()) {
+    if (token && core_.embedRowBytes()) {
+        gpu_.impl_->leases.push_back(core_.leaseEmbeddings());
+        gpu_.embeddingCachedFromDeviceId(core_.embedCacheData(),w.embeddingCodec,core_.embedCacheSlots(),
+                                        d_.h,core_.embedHashTable(),core_.embedHashSize(),token->id,emb,
+                                        token->valid,token->step,token->valid,token->step-1);
+    } else if (auto stride=core_.embedRowBytes()) {
         // This slab is recycled only after the GPU retires the read. Remap
         // just the embedding lookup, leaving the original IDs for PLE.
         auto packed=gpu_.impl_->reserve(b*stride);
@@ -1878,10 +2288,12 @@ Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const
         for (uint32_t i=0;i<b;++i) local.data<uint32_t>()[i]=i;
         gpu_.embedding({packed,w.embeddingCodec,b,d_.h},local,emb,b);
     } else {
-        auto tokens=gpu_.upload(ids.data(),ids.size_bytes());
+        auto tokens=token ? token->id : gpu_.upload(ids.data(),ids.size_bytes());
         uint32_t first=0;
         for (const auto& part:w.embedding.parts) {
-            gpu_.embedding(part,tokens,emb,b,first);
+            if (token) gpu_.embeddingFromDeviceId(part,tokens,emb,token->valid,token->step,
+                                                  first,d_.vocab,token->valid,token->step-1);
+            else gpu_.embedding(part,tokens,emb,b,first);
             first+=part.rows;
         }
     }
@@ -1932,11 +2344,16 @@ Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const
     }
     for (uint32_t layer=c.draft_ ? d_.layers : 0;layer<(c.draft_ ? d_.layers+1 : d_.layers);++layer) {
         if (!trace_) arena_.rewind(mark);
-        auto x=layer==pleLayer ? inject(streams,ids,c,journal,staged) : streams;
+        auto x=layer==pleLayer ? inject(streams,ids.first(b),c,journal,staged) : streams;
         // The attention residual has consumed x by the time the MLP
         // injects back into streams. Traces retain each layer separately.
         if (trace_) streams=arena_.allocate(streams.bytes);
-        block(layer,x,pos,c,journal,streams);
+        streams=block(layer,x,pos,c,journal,streams,budget);
+        if (streams.bytes!=size_t(b)*d_.wide()*4) {
+            b=rows(streams,d_.wide());
+            pos=pos.sub(0,b*sizeof(Position));
+            for (size_t i=b;i<staged.size();++i) tickets[i]={};
+        }
     }
     if (!trace_) arena_.rewind(mark);
     View logits;
@@ -1944,16 +2361,23 @@ Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const
         size_t pitch=d_.wide()*4;
         auto features=head==Head::Last ? streams.sub((b-1)*pitch,pitch) : streams;
         auto mix=mhc_pre_mix(c.draft_ ? w.draftMix : w.targetMix,features,false);
-        logits=project(w.head,mix.input,head==Head::Last ? 1 : b);
+        if (shortlistIds.bytes) {
+            logits=headRows(mix.input,shortlistIds);
+            if (stats_) {
+                ++stats_->shortlistHeads;
+                stats_->shortlistRows+=shortlistIds.bytes/4;
+            }
+        } else logits=project(w.head,mix.input,head==Head::Last ? 1 : b);
     }
     c.length_+=b;
     if (!journal) c.restoredSsm_.clear();
     else if (c.activeWidth()==2) {
-        for (auto& [rows,out]:c.journals_) gpu_.copy(rows.sub(0,out.bytes),out);
+        c.commitJournals(gpu_,b);
         c.slot_=1-c.slot_;
     }
     c.batch_=journal ? b : 0;
     c.feedback_=journal ? streams : View{};
-    return {logits,streams};
+    if (journal) c.history_=c.saved_[b-1];
+    return {logits,streams,b};
 }
 } // namespace q4ios

@@ -72,6 +72,7 @@ bool GpuGate::suspended() const {
 
 struct MetalBuffer::Impl { id<MTLBuffer> buffer; };
 void* MetalBuffer::native() const { return (__bridge void*)impl_->buffer; }
+uint64_t MetalBuffer::gpuAddress() const { return impl_ ? impl_->buffer.gpuAddress : 0; }
 void* MetalBuffer::contents() const { return impl_->buffer.contents; }
 std::size_t MetalBuffer::size() const { return impl_->buffer.length; }
 

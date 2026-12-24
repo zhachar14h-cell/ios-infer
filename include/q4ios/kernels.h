@@ -1,20 +1,11 @@
 #pragma once
 #include "q4ios/io_streamer.h"
+#include <cstddef>
 #include <string>
 #include <unordered_map>
 
 namespace q4ios {
 
-// Contiguous byte range. Arena storage may be recycled only after submit()
-// returns, or in GPU order for scratch that the CPU never touches.
-struct View {
-    MetalBuffer buffer;
-    size_t offset = 0, bytes = 0;
-    View sub(size_t start, size_t length) const;
-    template<class T = float> T* data() const {
-        return reinterpret_cast<T*>(static_cast<std::byte*>(buffer.contents()) + offset);
-    }
-};
 class Arena {
 public:
     Arena(const MetalContext&, size_t bytes);
@@ -59,11 +50,44 @@ struct ExpertBinding {
 };
 struct ExpertWork { View hidden, branches; }; // [B,9,I], [B,9,H]
 struct ExpertOutput { View routed, shared, output; };
+struct ProbeResult {
+    uint32_t coldCount;
+    uint32_t hotCount;
+    uint32_t uniqueCount;
+    uint32_t pad;
+    uint32_t coldIds[128];
+    uint32_t hotIds[128];
+};
+static_assert(sizeof(ProbeResult) == 1040 &&
+              offsetof(ProbeResult, coldCount) == 0 &&
+              offsetof(ProbeResult, hotCount) == 4 &&
+              offsetof(ProbeResult, uniqueCount) == 8 &&
+              offsetof(ProbeResult, pad) == 12 &&
+              offsetof(ProbeResult, coldIds) == 16 &&
+              offsetof(ProbeResult, hotIds) == 528);
+struct HotWavePlan {
+    View probe;
+    View table;
+    View map;
+    Dimensions dims{};
+    Codec codec = Codec::Q2_5;
+    uint32_t batch = 0;
+    uint32_t cap1 = 0;
+    uint32_t cap2 = 0;
+    bool includeShared = false;
+    const ProbeResult& result() const { return *probe.data<ProbeResult>(); }
+};
 struct GdnState { View ring, ssm; };
 struct AttentionState { View keys, values, pooled, tail; bool narrow=false; };
 struct PleState { View ring, ids; };
 struct Mix { View input, inject; };
-struct Output { View logits, streams; };
+struct Output { View logits, streams; uint32_t verifiedCount=0; };
+// Per verification pass. Only distinct cold routes outside row zero count.
+// Saved records are known misses skipped at cut layers, excluding future layers.
+struct SpecBudget {
+    uint32_t limit=0, used=0, saved=0;
+    uint32_t prefix(const uint32_t* ids, const HotExpertSlot* table, uint32_t batch);
+};
 using Trace = std::unordered_map<std::string, View>;
 enum class Epilogue : uint32_t { Linear = 0, MixDown = 3, Inject = 4 };
 enum class Broadcast : uint32_t { Inject, Replicate, Add };
@@ -79,6 +103,8 @@ public:
     // all prefixes and reports producer/command errors before views are reused.
     void flush();
     double submit();
+    uint64_t signalEvent();
+    void waitEvent(uint64_t value);
     double gpuSeconds() const;
     double stallSeconds() const;
     // Drop the entire uncommitted stream, including producer holds. A
@@ -94,6 +120,7 @@ public:
     // nonfinite row, vocab means every ID was excluded.
     View argmax(View logits, uint32_t vocab, std::span<const uint32_t> history={},
                 std::span<const uint32_t> suffix={});
+    View argmaxShortlist(View logits, View vocabIds, uint32_t count, View out = {});
     struct LinearTarget {
         Matrix w;
         View y;
@@ -108,6 +135,15 @@ public:
     // W may use BF16, FP32 or Q4_25. M is independent of the decoder batch.
     void denseGemm(const Matrix& w, View x, View y, uint32_t rowsM, View bias = {});
     void embedding(const Matrix&, View ids, View out, uint32_t batch, uint32_t first = 0);
+    void embeddingFromDeviceId(const Matrix& w, View deviceId, View out,
+                               View validOut, uint32_t stepIdx,
+                               uint32_t first = 0, uint32_t vocab = 0,
+                               View prevValid = {}, uint32_t prevIdx = 0);
+    void embeddingCachedFromDeviceId(View cacheData, Codec codec, uint32_t numSlots, uint32_t h,
+                                     View hashTable, uint32_t tableSize,
+                                     View deviceId, View out,
+                                     View validOut, uint32_t stepIdx,
+                                     View prevValid = {}, uint32_t prevIdx = 0);
     void rmsnorm(const Matrix&, View x, View y, uint32_t width, View gate = {});
     void mhc_pre_mix(View normalized, View gates, View mixed, uint32_t h);
     void mhc_post_inject(View raw, View branch, View scale, View out, uint32_t h,
@@ -133,6 +169,11 @@ public:
     // Multiple disjoint waves (including shared ID E) may feed one reduction.
     void expert_wave(std::span<const ExpertBinding>, Codec, const Dimensions&,
                      View x, Routes, ExpertWork, uint32_t batch, bool pinnedLayer=false);
+    HotWavePlan probeHotExperts(View hotLayerTable, View routeIds, uint32_t batch,
+                                const Dimensions& d, Codec routedCodec, bool includeShared,
+                                bool pinnedLayer = false);
+    void dispatchHotWave(const HotWavePlan& plan, View x, ExpertWork work,
+                         std::span<const MetalBuffer> resources = {});
     void moe_fused_experts_swiglu(ExpertWork, Routes, View sharedGate, ExpertOutput,
                                  uint32_t batch, uint32_t h, bool needDebugOutputs=true);
     void mrope_angles(View positions, View angles, uint32_t rotary);
@@ -214,13 +255,15 @@ private:
     struct StepInputs {
         View qkv, a, beta;
         Matrix conv, log, dt;
+        uint32_t writtenBatch=0;
     };
     struct StepWork { View conv, q, k, v, beta, decay, y; };
     void recurrence(Kernels&, uint32_t layer, const StepInputs&, StepWork, uint32_t rows,
                     uint32_t past, GdnState output);
     View working(View v) const;
     View journal(Kernels&, View, uint32_t batch, bool seed);
-    struct Journal { View rows, output; };
+    void commitJournals(Kernels&, uint32_t kept);
+    struct Journal { View rows, output; uint32_t writtenBatch; };
     std::vector<Journal> journals_;
     std::vector<StepInputs> steps_;
     uint64_t replayPeak_=0;
@@ -242,6 +285,7 @@ struct RouteStats {
     // Demand is counted once per distinct expert within a verification tile.
     uint64_t records=0, hot=0, coldLayers=0, forecasts=0;
     uint64_t targetCalls=0, targetRows=0, heads=0, drafts=0, checkpoints=0;
+    uint64_t shortlistHeads=0, shortlistRows=0;
     uint64_t rebases=0, pairs=0, historyBytes=0;
     bool prefetch=false, segmented=true;
 };
@@ -255,14 +299,22 @@ public:
             ExpertStreamer&, PleStreamer&, Trace* = nullptr, RouteStats* = nullptr);
     ~Decoder();
     Output target(Cache&, std::span<const uint32_t> ids,
-                  std::span<const Position> = {}, bool journal = false, std::span<const VisualScatter> visual = {});
+                  std::span<const Position> = {}, bool journal = false, std::span<const VisualScatter> visual = {},
+                  SpecBudget* budget = nullptr);
     Output prefill(Cache&, std::span<const uint32_t> ids, bool last,
                    std::span<const Position> = {}, std::span<const VisualScatter> visual = {});
     // Append feature/following-ID pairs, omitting query, attend, MLP and LM head.
     void rebase(Cache&, std::span<const uint32_t> following, View previous,
                 std::span<const Position> = {}, std::span<const VisualScatter> visual = {});
+    // Optional packed uint32 IDs select logits for a single greedy draft row.
     Output mtp(Cache&, std::span<const uint32_t> following, View previous,
-               std::span<const Position> featurePositions = {}, std::span<const VisualScatter> visual = {});
+               std::span<const Position> featurePositions = {}, std::span<const VisualScatter> visual = {},
+               View shortlistIds = {});
+    // Append one speculative pair. A missing embedding invalidates this step
+    // and its successors. Read chainValid and warm misses only after submit().
+    Output mtpFromDeviceId(Cache&, View deviceId, View previous, View chainValid, uint32_t step,
+                           View shortlistIds = {});
+    void warmEmbedding(uint32_t id) const;
     View project(const std::string& name, View x, uint32_t batch,
                  Epilogue = Epilogue::Linear);
     // One target stream row in, one logit per requested vocabulary ID in order.
@@ -273,7 +325,7 @@ public:
     View qsa_indexer_and_attn(uint32_t layer, View x, View positions, Cache&, bool journal = false,
                               bool kvOnly = false);
     View ple_layer1_inject(View streams, std::span<const uint32_t> ids, Cache&, bool journal = false);
-    View moe(uint32_t layer, View x);
+    View moe(uint32_t layer, View x, SpecBudget* budget = nullptr);
 private:
     Kernels& gpu_;
     Arena& arena_;
@@ -288,7 +340,7 @@ private:
     struct Mixer;
     struct Parameters;
     std::unique_ptr<Parameters> params_;
-    std::vector<ExpertBinding> hot_,cold_;
+    std::vector<ExpertBinding> hot_, cold_;
     Matrix weight(const std::string&);
     Projection projection(const std::string&);
     Mixer mixer(const std::string&, bool inject);
@@ -298,15 +350,18 @@ private:
         View dst = {};
     };
     View project(const Projection&, View x, uint32_t batch, Epilogue = Epilogue::Linear, View dst = {});
+    View headRows(View mixed, View ids);
     std::array<View, 4> projectMulti(std::initializer_list<MultiSpec>, View x, uint32_t batch);
     Mix mhc_pre_mix(const Mixer&, View streams, bool inject = true);
     Mix mixNormalized(const Mixer&, View normalized, bool inject);
     void record(const std::string&, View);
     View norm(const Matrix&, View x, uint32_t width, View gate = {});
-    void block(uint32_t layer, View x, View positions, Cache&, bool journal, View out);
+    View block(uint32_t layer, View x, View positions, Cache&, bool journal, View out, SpecBudget*);
     View inject(View, std::span<const uint32_t>, Cache&, bool, std::span<ReadTicket>);
     enum class Head { All, Last, None, DraftKV };
+    struct DeviceToken { View id, valid; uint32_t step; };
     Output forward(Cache&, std::span<const uint32_t>, std::span<const Position>,
-                   View previous, bool journal, Head head, std::span<const VisualScatter>);
+                   View previous, bool journal, Head head, std::span<const VisualScatter>,
+                   const DeviceToken* token = nullptr, SpecBudget* budget = nullptr, View shortlistIds = {});
 };
 } // namespace q4ios

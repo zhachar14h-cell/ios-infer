@@ -36,6 +36,7 @@ public:
     void* contents() const;
     std::size_t size() const;
     void* native() const;  // borrowed id<MTLBuffer>, lifetime tied to this owner
+    uint64_t gpuAddress() const;
 private:
     friend class MetalContext;
     friend class Kernels;

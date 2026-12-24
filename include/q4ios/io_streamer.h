@@ -8,9 +8,43 @@
 #include <vector>
 
 namespace q4ios {
+// Contiguous byte range. Arena storage may be recycled only after submit()
+// returns, or in GPU order for scratch that the CPU never touches.
+struct View {
+    MetalBuffer buffer;
+    size_t offset = 0, bytes = 0;
+    View sub(size_t start, size_t length) const;
+    template<class T = float> T* data() const {
+        return reinterpret_cast<T*>(static_cast<std::byte*>(buffer.contents()) + offset);
+    }
+};
+
+struct HotExpertSlot {
+    uint64_t gate, up, down, valid;
+    uint32_t id, pad;
+};
+static_assert(sizeof(HotExpertSlot) == 40 &&
+              offsetof(HotExpertSlot, gate) == 0 &&
+              offsetof(HotExpertSlot, up) == 8 &&
+              offsetof(HotExpertSlot, down) == 16 &&
+              offsetof(HotExpertSlot, valid) == 24 &&
+              offsetof(HotExpertSlot, id) == 32 &&
+              offsetof(HotExpertSlot, pad) == 36);
+
+struct EmbedHashEntry {
+    uint32_t id;
+    uint32_t slot;
+};
+static_assert(sizeof(EmbedHashEntry) == 8 &&
+              offsetof(EmbedHashEntry, id) == 0 &&
+              offsetof(EmbedHashEntry, slot) == 4);
+
 // The OS limit already accounts for resident allocations. Absent on desktop.
 std::optional<uint64_t> availableMemory();
-namespace detail { struct Transfer; }
+namespace detail {
+struct Transfer;
+std::size_t rowBytes(Codec, std::size_t width);
+}
 
 // Copies share the same read and hold the slot. CPU pointers are valid only
 // while a ticket is held. GPU use goes through MetalContext, never a raw pointer.
@@ -48,6 +82,15 @@ public:
     std::size_t embedRowBytes() const;
     std::size_t embedCacheBytes() const;
     void gatherEmbeddings(std::span<const uint32_t> ids, std::span<std::byte> dst) const;
+    void warmEmbeddings(std::span<const uint32_t> ids) const;
+    void prewarmTopRows(uint32_t count = 4096) const;
+    // Hold the lease through GPU retirement. A cache miss cannot replace
+    // either the packed rows or their hash entries while a reader is active.
+    std::shared_ptr<void> leaseEmbeddings() const;
+    View embedCacheData() const;
+    View embedHashTable() const;
+    uint32_t embedCacheSlots() const;
+    uint32_t embedHashSize() const;
     std::size_t allocatedBytes() const { return allocated_; }
 private:
     friend class ExpertStreamer;
@@ -87,6 +130,15 @@ struct IoStats {
     uint64_t dynamicHits, promotions, evictions;
 };
 
+struct HotLayerSnapshot {
+    View layerTable;
+    std::span<const MetalBuffer> resources;
+    bool fullyPinned;
+    // Keeps this layer's table and indirect resources immutable until the
+    // last command that reads them retires. Other layers remain mutable.
+    std::shared_ptr<void> lease;
+};
+
 class ExpertStreamer {
 public:
     ExpertStreamer(const ModelFiles&, const MetalContext&, IoOptions = {});
@@ -102,6 +154,7 @@ public:
     std::size_t predictNext(uint32_t currentLayer, std::span<const float> mixed,
                             const ResidentCoreLoader& core);
     void discardPrefetch();
+    static std::size_t hotTableBytes(const Header& routed);
     PoolBudget budget() const;
     // Complete priority order, highest first. Install before pinning any records.
     void setRanking(std::span<const HotExpert>);
@@ -114,6 +167,9 @@ public:
                        const std::function<bool()>& interrupt = {});
     std::size_t hotCount() const;
     unsigned slotCount() const;
+    void setSharedExpert(uint32_t layer, View gate, View up, View down);
+    HotLayerSnapshot snapshotLayer(uint32_t layer);
+    void recordHotHits(uint32_t layer, std::span<const uint32_t> hotIds);
     // Atomic snapshot for the all-resident single-command-buffer path.
     std::vector<ReadTicket> pinnedLayer(uint32_t layer) const;
     IoStats stats() const;

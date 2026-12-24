@@ -81,13 +81,18 @@ IoOptions budget(ModelOptions& o, const ModelFiles& files) {
         // PLE uses one 4 KiB staging window per slot and a 4096-row cache.
         const auto pleBytes=16*4096+(io.noCache ? 0 : detail::up(4096*ple,page));
         io.otherBytes=(512ull<<20)+scratch+detail::up(d.wide()*4,page)+cache+pleBytes-io.tileBytes;
+        if (o.maxDepth) {
+            constexpr size_t hostIds=maxShortlistIds*sizeof(uint32_t);
+            const auto uploadSlab=detail::up(hostIds,2*page);
+            io.otherBytes+=hostIds+2*uploadSlab;
+        }
     }
     if (o.guardBytes) io.guardBytes=*o.guardBytes;
     check(io.guardBytes<=io.ramCapBytes,"guard exceeds RAM cap");
     const auto& h=files.header(Role::Routed);
     const auto fixed=static_cast<__int128>(ResidentCoreLoader::plannedBytes(files))+h.headerBytes+
                      files.header(Role::Ple).headerBytes+uint64_t(io.slots)*h.recordStride+
-                     io.otherBytes+io.tileBytes+io.guardBytes;
+                     ExpertStreamer::hotTableBytes(h)+io.otherBytes+io.tileBytes+io.guardBytes;
     check(fixed<=io.ramCapBytes,"RAM cap cannot fit core, staging, state, scratch and guard");
     if (auto available=availableMemory())
         check(fixed<=*available,"Insufficient Jetsam headroom for the core and inference arenas.");
@@ -203,7 +208,8 @@ void roofline(RooflinePhase& t, const RouteStats& r, const ModelFiles& files) {
         else if (&e!=&head && &e!=&emb && e.codec()!=Codec::I64) target+=e.length;
     }
     const double d=f+t.demandRecords*stride+r.targetCalls*(target+2*62'914'560)+
-        r.heads*head.length+r.drafts*draft+(r.targetRows+r.drafts+r.pairs)*emb.rowBytes+
+        (r.heads-r.shortlistHeads)*head.length+r.shortlistRows*head.rowBytes+
+        r.drafts*draft+(r.targetRows+r.drafts+r.pairs)*emb.rowBytes+
         r.checkpoints*65'050'640.+r.historyBytes+r.rebases*13'587'200.+r.pairs*2112.;
     const double w=(t.predictions-t.useful)*stride, hidden=t.onTime*stride;
     const double router=r.forecasts*1'048'576.;
@@ -289,6 +295,7 @@ struct Qwen4Model::Impl {
           arena(metal,scratch), last{metal.resident(detail::up(d.wide()*4,page)),0,d.wide()*4} {
         options.configureRanking(experts,files,path);
         experts.setPendingBytes(0);
+        if (options.profile!=Profile::Mini && !options.noCache) core.prewarmTopRows();
     }
 
     uint64_t extraKvBytes(uint64_t bytes) const {
@@ -563,6 +570,7 @@ struct Qwen4Model::Impl {
         }
         t.depth=depth;
         t.ngramDraftDepth=sampling.ngramDraftDepth;
+        t.maxSpecColdRecords=sampling.greedy ? sampling.maxSpecColdRecords : 0;
         t.ioSplit=options.ioSplit;
         t.capacity=activeCap;
         t.allocatedCapacity=target.capacity();
@@ -756,6 +764,12 @@ struct Qwen4Model::Impl {
             t.accepted=r.accepted;
             t.ngramProposed=r.ngramProposed;
             t.ngramAccepted=r.ngramAccepted;
+            t.truncatedRounds=r.truncatedRounds;
+            t.truncatedRows=r.truncatedRows;
+            t.specColdRecords=r.specColdRecords;
+            t.specColdSaved=r.specColdSaved;
+            t.shortlistHeads=routes.shortlistHeads;
+            t.shortlistRows=routes.shortlistRows;
             t.rejected=r.rejected;
             t.verified=r.verified;
             t.rebased=r.rebased;
@@ -923,6 +937,10 @@ std::string RooflineTelemetry::json() const {
      <<",\"rejected\":"<<rejected<<",\"verified_rows\":"<<verified<<",\"rebased_rows\":"<<rebased
      <<",\"ngram_draft\":"<<ngramDraftDepth<<",\"ngram_proposed\":"<<ngramProposed
      <<",\"ngram_accepted\":"<<ngramAccepted
+     <<",\"max_spec_cold\":"<<maxSpecColdRecords<<",\"spec_cold_records\":"<<specColdRecords
+     <<",\"spec_cold_saved\":"<<specColdSaved<<",\"truncated_rounds\":"<<truncatedRounds
+     <<",\"truncated_rows\":"<<truncatedRows
+     <<",\"shortlist_heads\":"<<shortlistHeads<<",\"shortlist_rows\":"<<shortlistRows
      <<",\"mean_accepted\":"<<meanAccepted<<",\"mean_progress\":"<<meanProgress
      <<",\"b1_tok_s\":"<<b1TokPerSec<<",\"mtp_tok_s\":"<<mtpTokPerSec<<",\"peak_rss_mb\":"<<peakRssMB
      <<",\"peak_footprint_mb\":"<<peakFootprintMB<<",\"resize_seconds\":"<<resizeSeconds<<",\"min_os_available_mb\":";

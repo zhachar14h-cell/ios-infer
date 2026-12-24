@@ -5,6 +5,7 @@
 #include "io_faults.h"
 #endif
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <numeric>
@@ -33,27 +34,35 @@ bool repeatingSuffix(std::span<const uint32_t> tokens) {
 }
 
 void draftSuffix(std::span<const uint32_t> prompt, std::span<const uint32_t> generated,
-                 size_t count, std::vector<uint32_t>& inputs, const auto& stop) {
+                 size_t count, std::vector<uint32_t>& inputs, const auto& stop, uint32_t mtpDepth) {
     // Search across the prompt/reply boundary without copying either span.
     const size_t n=prompt.size()+generated.size();
     if (n<3) return;
     auto at=[&](size_t i) { return i<prompt.size() ? prompt[i] : generated[i-prompt.size()]; };
-    const auto a=at(n-3), b=at(n-2), c=at(n-1);
-    size_t match=n;
-    for (size_t next=n-1;next>=2;--next) {
-        if (at(next-1)!=c || at(next-2)!=b) continue;
-        if (next>=3 && at(next-3)==a) {
-            match=next;
-            break;
-        }
-        if (match==n) match=next; // latest pair, only if no triple matches
+    size_t matchEnd=0, best=0;
+    for (size_t end=n-1;end>=2 && end>best && best<16;--end) {
+        if (at(end-1)!=at(n-1) || at(end-2)!=at(n-2)) continue;
+        size_t len=2;
+        while (len<16 && len<end && at(end-1-len)==at(n-1-len)) ++len;
+        if (len>best) { best=len; matchEnd=end; }
     }
-    for (size_t i=match;i<n && i-match<count;++i) {
-        inputs.push_back(at(i));
+    if (best<2 || (best==2 && mtpDepth)) return;
+    count=std::min<size_t>(count,best>=6 ? 15 : best>=4 ? 7 : best==3 ? 3 : 1);
+    for (size_t i=matchEnd;i<matchEnd+count;++i) {
+        inputs.push_back(i<n ? at(i) : inputs[1+(i-n)]);
         if (stop(inputs.back())) break;
     }
 }
 } // namespace
+
+#ifdef Q4IOS_TESTING
+std::vector<uint32_t> test::suffixDraft(std::span<const uint32_t> prompt, std::span<const uint32_t> generated,
+                                        uint32_t count, uint32_t depth, uint32_t stop) {
+    std::vector<uint32_t> inputs{generated.back()};
+    draftSuffix(prompt,generated,count,inputs,[&](auto id){return id==stop;},depth);
+    return {inputs.begin()+1,inputs.end()};
+}
+#endif
 
 Distribution distribution(std::span<const float> logits, const Sampling& s,
                           std::span<const uint32_t> generated) {
@@ -163,6 +172,23 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
     };
     DecodeResult out;
     if (!limit) return out;
+    uint32_t base=16384;
+#ifdef Q4IOS_TESTING
+    base=test::shortlistBase;
+#endif
+    std::vector<uint32_t> shortlistIds;
+    View deviceShortlist;
+    auto remember=[&](uint32_t id) {
+        if (shortlistIds.empty() || id<base || shortlistIds.size()>=maxShortlistIds) return;
+        if (std::find(shortlistIds.begin()+base,shortlistIds.end(),id)==shortlistIds.end())
+            shortlistIds.push_back(id);
+    };
+    if (depth && s.greedy && !s.presencePenalty && d_.vocab>base) {
+        shortlistIds.reserve(maxShortlistIds);
+        shortlistIds.resize(base);
+        std::iota(shortlistIds.begin(),shortlistIds.end(),0u);
+        for (auto id:prompt) remember(id);
+    }
     bool inThinking=false;
     for (auto id:prompt)
         if (id==Tokenizer::thinkStart || id==Tokenizer::thinkEnd) inThinking=id==Tokenizer::thinkStart;
@@ -171,6 +197,7 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
     std::span<const uint32_t> closing;
     auto append=[&](uint32_t id) {
         out.tokens.push_back(id);
+        remember(id);
         if (id==Tokenizer::thinkStart) {
             inThinking=true;
             thinkingTokens.clear();
@@ -223,6 +250,11 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
         return {{id,1}};
     };
     const auto suffixDepth=s.greedy ? s.ngramDraftDepth : 0;
+    // Pressure can disable proposals without invalidating an existing draft.
+    const bool maintainDraft=depth!=0;
+    constexpr uint32_t maxProposals=15; // row zero belongs to the pending seed
+    double emaAccept=.75;
+    uint32_t suffixBackoff=0;
     out.tokens.reserve(limit);
     while (out.tokens.size()<limit) {
         @autoreleasepool {
@@ -238,23 +270,56 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
                 if (done) break;
             }
             std::vector<uint32_t> inputs{pending};
-            std::vector<Distribution> mtpProposals;
+            std::vector<Distribution> draftProbabilities;
             const bool canDraft=!forced && closing.empty();
-            if (canDraft && suffixDepth)
-                draftSuffix(prompt,out.tokens,std::min<size_t>(suffixDepth,limit-out.tokens.size()),inputs,stop);
+            if (canDraft && suffixDepth) {
+                const auto count=suffixBackoff ? std::min(3u,suffixDepth) : suffixDepth;
+                draftSuffix(prompt,out.tokens,std::min<size_t>(count,limit-out.tokens.size()),inputs,stop,depth);
+            }
             const bool suffix=inputs.size()>1;
-            // One of the 16 verification rows belongs to the pending seed.
-            const auto proposals=std::min<size_t>({depth,15,limit-out.tokens.size()});
-            if (canDraft && proposals && !suffix) {
+            bool adapt=s.greedy && depth>=2;
+#ifdef Q4IOS_TESTING
+            if (test::forceDraft) adapt=false;
+#endif
+            uint32_t activeDepth=depth;
+            if (adapt && emaAccept<.72) activeDepth=emaAccept<.48 ? 1 : 2;
+            const auto proposals=std::min<size_t>({activeDepth,maxProposals,limit-out.tokens.size()});
+            const bool mtp=canDraft && proposals && !suffix;
+            const auto seedLength=target_.length();
+            if (mtp) {
                 if (!ensure(1+proposals)) break;
                 arena_.rewind();
-                check(draft_.length()+1==target_.length(),"draft position drift");
-                draft_.bookmarkDraft(gpu_);
+                check(draft_.length()+1==seedLength,"draft position drift");
+                const uint32_t shortlistCount=uint32_t(shortlistIds.size());
+                if (deviceShortlist.bytes!=4*shortlistCount)
+                    deviceShortlist=gpu_.upload(shortlistIds.data(),4*shortlistCount);
+                bool chain=proposals>1 && s.greedy && !s.presencePenalty;
+#ifdef Q4IOS_TESTING
+                if (test::forceDraft) chain=false;
+#endif
+                std::array<View,maxProposals> devIds;
+                View chainValid;
+                if (chain) {
+                    // The CPU gathers the seed. Device lookups set subsequent flags.
+                    const uint32_t valid[maxProposals]={1};
+                    chainValid=gpu_.upload(valid,proposals*sizeof(uint32_t));
+                }
                 auto features=last;
-                // This temporary suffix supplies only q's tentative history.
                 for (unsigned j=0;j<proposals;++j) {
-                    auto draft=decoder_.mtp(draft_,{&inputs.back(),1},features);
-                    auto winners=reduce(draft.logits);
+                    auto draft=chain && j
+                        ? decoder_.mtpFromDeviceId(draft_,devIds[j-1],features,chainValid,j,deviceShortlist)
+                        : decoder_.mtp(draft_,{&inputs.back(),1},features,{},{},deviceShortlist);
+                    auto winners=shortlistCount
+                        ? gpu_.argmaxShortlist(draft.logits,deviceShortlist,shortlistCount)
+                        : reduce(draft.logits);
+                    features=draft.streams;
+                    // The seed used the verified previous feature. Only later
+                    // draft rows depend on speculative features.
+                    if (!j && proposals>1) draft_.bookmarkDraft(gpu_);
+                    if (chain) {
+                        devIds[j]=winners;
+                        continue;
+                    }
                     gpu_.submit();
                     auto q=probabilities(draft.logits,winners,0);
                     double u=s.matchSeed ? draws[out.tokens.size()] : uniform(draftRng);
@@ -267,40 +332,61 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
                     }
 #endif
                     inputs.push_back(id);
-                    out.tokens.push_back(id);
-                    mtpProposals.push_back(std::move(q));
-                    features=draft.streams;
+                    out.tokens.push_back(id); // tentative history for the next q
+                    if (!s.greedy && !s.matchSeed) draftProbabilities.push_back(std::move(q));
                     if (stop(id)) break;
                 }
-                out.tokens.resize(start+1);
+                if (chain) {
+                    gpu_.submit();
+                    for (unsigned j=0;j<proposals;++j) {
+                        if (!chainValid.data<uint32_t>()[j]) {
+                            // Keep the preceding ID for verification. Its missing
+                            // embedding invalidates this step and all successors.
+                            decoder_.warmEmbedding(inputs.back());
+                            break;
+                        }
+                        auto id=*devIds[j].data<uint32_t>();
+                        check(id<d_.vocab,"nonfinite draft logits");
+                        inputs.push_back(id);
+                        if (stop(id)) break;
+                    }
+                } else out.tokens.resize(start+1);
             }
 
             if (suffix && !ensure(inputs.size())) break;
             arena_.rewind();
             const bool verify=inputs.size()>1;
-            auto y=decoder_.target(target_,inputs,{},verify);
-            auto winners=reduce(y.logits,std::span(inputs).subspan(1));
+            SpecBudget budget{s.greedy ? s.maxSpecColdRecords : 0};
+            auto y=decoder_.target(target_,inputs,{},verify,{},&budget);
+            const auto verified=std::span(inputs).first(y.verifiedCount);
+            auto winners=reduce(y.logits,verified.subspan(1));
             gpu_.submit();
             ++out.steps;
-            out.verified+=inputs.size();
-            out.proposed+=inputs.size()-1;
-            if (suffix) out.ngramProposed+=inputs.size()-1;
+            out.verified+=verified.size();
+            out.proposed+=verified.size()-1;
+            if (suffix) out.ngramProposed+=verified.size()-1;
+            out.specColdRecords+=budget.used;
+            out.specColdSaved+=budget.saved;
+            out.truncatedRounds+=verified.size()<inputs.size();
+            out.truncatedRows+=inputs.size()-verified.size();
+            if (suffix && verified.size()<inputs.size()) suffixBackoff=maxProposals+1;
+            else if (suffixBackoff) --suffixBackoff;
             uint32_t kept=1;
             // At row j the generated history ends at inputs[j]. Neither a
             // rejected proposal nor an unverified suffix enters the penalty.
-            for (size_t j=0;j<inputs.size() && closing.empty() && out.tokens.size()<limit;++j) {
+            for (size_t j=0;j<verified.size() && closing.empty() && out.tokens.size()<limit;++j) {
                 auto p=probabilities(y.logits,winners,j);
                 auto u=draws[out.tokens.size()];
-                if (j+1==inputs.size()) {
+                if (j+1==verified.size()) {
                     pending=draw(p,u);
                     break;
                 }
-                auto id=inputs[j+1];
+                auto id=verified[j+1];
                 Decision decision;
                 if (s.greedy || s.matchSeed) {
                     auto choice=draw(p,u);
                     decision={choice==id,choice};
-                } else decision=rejectSample(p,mtpProposals[j],id,uniform(acceptRng),u);
+                } else decision=rejectSample(p,draftProbabilities[j],id,uniform(acceptRng),u);
                 if (!decision.accept) {
                     pending=decision.token;
                     ++out.rejected;
@@ -312,6 +398,8 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
                 if (stop(id)) break;
             }
             if (suffix) out.ngramAccepted+=kept-1;
+            if (adapt && mtp && verified.size()>1)
+                emaAccept+=.2*(double(kept-1)/(verified.size()-1)-emaAccept);
 
 #ifdef Q4IOS_TESTING
             if (test::committedLogits)
@@ -319,29 +407,30 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
 #endif
             auto selected=verify ? target_.crop(gpu_,kept) : y.streams;
             if (verify && (kept<inputs.size() || target_.activeWidth()==1)) gpu_.submit();
-            const auto previous=depth;
             // submit() has drained the target and released its hot tickets.
             // Rebase may enqueue new work, so never move this below rebase.
             if ((start || kept>1) && !publish()) break;
             const bool done=out.tokens.size()==limit || stop(out.tokens.back());
             const bool anotherRound=!done && (!closing.empty() || (out.tokens.size()+1<limit && !stop(pending)));
-            // A final pending correction/bonus is emitted without another
-            // target call. Finish the *verified* prefix before that happens.
-            // Use the width that made the bookmark even if pressure just
-            // disabled proposals for the next round.
-            if ((depth && anotherRound) || ((syncFinalState || forced) && previous)) {
-                if (!mtpProposals.empty()) draft_.restoreDraft(gpu_);
-                // Pair old X and verified X[0..kept-2] with the following
-                // input IDs. Never feed a chained proposal's state forward.
-                // The target streams occupy the front of the rewound arena.
-                // Logits and replay inputs have retired before draft rebasing.
-                arena_.rewind(y.streams.bytes);
-                auto prior=arena_.allocate(kept*pitch);
-                gpu_.copy(last,prior.sub(0,pitch));
-                if (kept>1) gpu_.copy(y.streams.sub(0,(kept-1)*pitch),prior.sub(pitch,(kept-1)*pitch));
-                decoder_.rebase(draft_,std::span(inputs).first(kept),prior);
-                out.rebased+=kept;
-                gpu_.copy(selected,last);
+            if (maintainDraft) {
+                // A stop or cache miss can shorten inputs after the GPU has
+                // already run every step. Rewind to the exact seed KV.
+                if (mtp && draft_.length()>seedLength) draft_.restoreDraft(gpu_);
+                auto rest=std::span(inputs).first(kept).subspan(mtp ? 1 : 0);
+                if (!rest.empty()) {
+                    arena_.rewind(y.streams.offset+y.streams.bytes);
+                    View prior;
+                    if (mtp) prior=y.streams.sub(0,rest.size()*pitch);
+                    else {
+                        // Suffix and forced inputs have no seed KV.
+                        prior=arena_.allocate(kept*pitch);
+                        gpu_.copy(last,prior.sub(0,pitch));
+                        if (kept>1) gpu_.copy(y.streams.sub(0,(kept-1)*pitch),prior.sub(pitch,(kept-1)*pitch));
+                    }
+                    decoder_.rebase(draft_,rest,prior);
+                    out.rebased+=rest.size();
+                }
+                if (anotherRound || syncFinalState) gpu_.copy(selected,last);
                 check(draft_.length()+1==target_.length(),"draft rebase failed");
                 // Otherwise the next draft submission also fences the rebase.
                 if (!anotherRound || !depth) gpu_.submit();

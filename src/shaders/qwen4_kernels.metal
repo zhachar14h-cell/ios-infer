@@ -160,6 +160,148 @@ kernel void moe_map_bucketed(device const Expert* table, device const uint* ids,
     }
 }
 
+struct ProbeResult {
+    uint coldCount;
+    uint hotCount;
+    uint uniqueCount;
+    uint pad;
+    uint coldIds[128];
+    uint hotIds[128];
+};
+struct ProbeMapParams {
+    uint batch, experts, includeShared, gateGroups, downGroups, pinned, pad0, pad1;
+};
+kernel void moe_probe_hot(device const Expert* table, device const uint* ids,
+                          device uint4* out, device ProbeResult* probe,
+                          device GpuRouteStats& stats, constant ProbeMapParams& p,
+                          uint lane [[thread_index_in_simdgroup]]) {
+    uint activeHot = 0, hotRouted = 0, coldRouted = 0;
+    uint count = p.experts + uint(p.includeShared != 0u);
+    for (uint base = 0; base < count; base += 32u) {
+        uint i = base + lane, used = 0;
+        uint2 ranks = 0;
+        bool isRouted = i < p.experts;
+        bool isShared = i == p.experts && p.includeShared != 0u;
+        bool hasWeight = i < count && (table[i].gate != nullptr);
+        if (isRouted) {
+            for (uint t = 0; t < p.batch; ++t) {
+                uint s = 9u;
+                for (uint k = 0; k < 8u; ++k) if (ids[t * 8u + k] == i) s = k;
+                ranks[t >> 3] |= s << (4u * (t & 7u));
+                used |= uint(s != 9u) << t;
+            }
+        } else if (isShared && hasWeight) {
+            for (uint t = 0; t < p.batch; ++t) {
+                ranks[t >> 3] |= 8u << (4u * (t & 7u));
+                used |= 1u << t;
+            }
+        }
+        uint liveHot = uint(used != 0u && hasWeight);
+        uint liveHotRouted = uint(isRouted && used != 0u && hasWeight);
+        uint liveCold = uint(isRouted && used != 0u && !hasWeight);
+        uint dstMap = activeHot + simd_prefix_exclusive_sum(liveHot);
+        uint dstHot = hotRouted + simd_prefix_exclusive_sum(liveHotRouted);
+        uint dstCold = coldRouted + simd_prefix_exclusive_sum(liveCold);
+        activeHot += simd_sum(liveHot);
+        hotRouted += simd_sum(liveHotRouted);
+        coldRouted += simd_sum(liveCold);
+        if (liveHot) out[2u + dstMap] = uint4(i, used, ranks);
+        if (liveHotRouted) probe->hotIds[dstHot] = i;
+        if (liveCold) probe->coldIds[dstCold] = i;
+    }
+    if (!lane) {
+        out[0] = uint4(p.gateGroups, activeHot, 1u, 0u);
+        out[1] = uint4(p.downGroups, activeHot, 1u, 0u);
+        probe->coldCount = coldRouted;
+        probe->hotCount = hotRouted;
+        probe->uniqueCount = hotRouted + coldRouted;
+        probe->pad = 0u;
+        if (p.pinned) stats.pinnedRecords += hotRouted;
+    }
+}
+
+struct ProbeBucketParams {
+    uint batch, experts, includeShared, cap1;
+    uint gateGroups1, downGroups1;
+    uint gateGroups2, downGroups2;
+    uint pinned, pad0, pad1, pad2;
+};
+kernel void moe_probe_hot_bucketed(device const Expert* table, device const uint* ids,
+                                   device uint4* out, device ProbeResult* probe,
+                                   device GpuRouteStats& stats,
+                                   constant ProbeBucketParams& p,
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    uint active1 = 0, active2 = 0, hotRouted = 0, coldRouted = 0;
+    uint count = p.experts + uint(p.includeShared != 0u);
+    for (uint base = 0; base < count; base += 32u) {
+        uint i = base + lane, used = 0;
+        uint2 ranks = 0;
+        bool isRouted = i < p.experts;
+        bool isShared = i == p.experts && p.includeShared != 0u;
+        bool hasWeight = i < count && (table[i].gate != nullptr);
+        if (isRouted) {
+            for (uint t = 0; t < p.batch; ++t) {
+                uint s = 9u;
+                for (uint k = 0; k < 8u; ++k) if (ids[t * 8u + k] == i) s = k;
+                ranks[t >> 3] |= s << (4u * (t & 7u));
+                used |= uint(s != 9u) << t;
+            }
+        } else if (isShared && hasWeight) {
+            for (uint t = 0; t < p.batch; ++t) {
+                ranks[t >> 3] |= 8u << (4u * (t & 7u));
+                used |= 1u << t;
+            }
+        }
+        uint cnt = hasWeight ? popcount(used) : 0u;
+        uint rem = cnt & 3u;
+        uint n1 = uint(rem == 1u);
+        uint n2 = (cnt >> 2) + uint(rem >= 2u);
+        uint liveHotRouted = uint(isRouted && used != 0u && hasWeight);
+        uint liveCold = uint(isRouted && used != 0u && !hasWeight);
+        uint dst1 = active1 + simd_prefix_exclusive_sum(n1);
+        uint dst2 = active2 + simd_prefix_exclusive_sum(n2);
+        uint dstHot = hotRouted + simd_prefix_exclusive_sum(liveHotRouted);
+        uint dstCold = coldRouted + simd_prefix_exclusive_sum(liveCold);
+        active1 += simd_sum(n1);
+        active2 += simd_sum(n2);
+        hotRouted += simd_sum(liveHotRouted);
+        coldRouted += simd_sum(liveCold);
+        if (liveHotRouted) probe->hotIds[dstHot] = i;
+        if (liveCold) probe->coldIds[dstCold] = i;
+        if (cnt) {
+            uint m = used;
+            uint slot2 = 0;
+            while (cnt >= 2u) {
+                uint take = min(cnt, 4u);
+                uint pairs = 0;
+                for (uint k = 0; k < take; ++k) {
+                    uint t = ctz(m);
+                    m &= m - 1u;
+                    pairs |= ((rank_at(ranks, t) << 4) | t) << (8u * k);
+                }
+                out[4u + p.cap1 + dst2 + slot2] = uint4(i, take, pairs, 0u);
+                ++slot2;
+                cnt -= take;
+            }
+            if (cnt == 1u) {
+                uint t = ctz(m);
+                out[4u + dst1] = uint4(i, t, rank_at(ranks, t), 0u);
+            }
+        }
+    }
+    if (!lane) {
+        out[0] = uint4(p.gateGroups1, active1, 1u, 0u);
+        out[1] = uint4(p.downGroups1, active1, 1u, 0u);
+        out[2] = uint4(p.gateGroups2, active2, 1u, 0u);
+        out[3] = uint4(p.downGroups2, active2, 1u, 0u);
+        probe->coldCount = coldRouted;
+        probe->hotCount = hotRouted;
+        probe->uniqueCount = hotRouted + coldRouted;
+        probe->pad = 0u;
+        if (p.pinned) stats.pinnedRecords += hotRouted;
+    }
+}
+
 // One lane consumes one float4. Four Q2/Q3 lanes (two Q4 lanes) read the
 // same low word. No cross-lane dependency between the loads and unpacking.
 struct Packed {
@@ -993,23 +1135,98 @@ DENSE_PAIR(dense_gemm_scalar_q4_25,dense_gemm_sg_q4_25,5)
 #undef DENSE_PAIR
 #undef DENSE_ARGS
 
+inline float decode_embed_col(device const uint* r, uint col, uint c) {
+    if (c >= 8u) return scalar(r, col, c);
+    uint n = c == 5u ? 128u : 64u, j = col % n;
+    r += (col / n) * (c == 3u ? 5u : c == 4u ? 7u : 17u);
+    uint q = c == 5u ? (r[1u + j / 8u] >> (4u * (j % 8u))) & 15u
+                     : (r[1u + j / 16u] >> (2u * (j % 16u))) & 3u;
+    if (c == 4u) q |= ((r[5u + j / 32u] >> (j % 32u)) & 1u) << 2;
+    float2 sb = float2(as_type<half2>(*r));
+    return fma(float(q), sb.x, sb.y);
+}
+
 kernel void token_embedding(device const uint* w, device const uint* ids, device float* out,
                             constant uint4& p, uint2 i [[thread_position_in_grid]]) {
     uint token=ids[i.y];
     if (token<p.z || token-p.z>=p.w) return;
     uint col=i.x%p.x, c=p.y;
     device const uint* r=w+ulong(token-p.z)*row_words(c,p.x);
-    float f;
-    if (c>=8) f=scalar(r,col,c);
-    else {
-        uint n=c==5 ? 128 : 64, j=col%n;
-        r+=(col/n)*(c==3 ? 5 : c==4 ? 7 : 17);
-        uint q=c==5 ? (r[1+j/8] >> (4*(j%8))) & 15 : (r[1+j/16] >> (2*(j%16))) & 3;
-        if (c==4) q |= ((r[5+j/32] >> (j%32)) & 1) << 2;
-        float2 sb=float2(as_type<half2>(*r));
-        f=fma(float(q),sb.x,sb.y);
+    out[i.y*p.x+col]=decode_embed_col(r,col,c);
+}
+
+struct EmbedHashEntry {
+    uint id;
+    uint slot;
+};
+struct EmbedDeviceParams {
+    uint h, codec, first, rows, vocab, stepIdx, prevIdx, hasPrevValid;
+};
+kernel void embed_from_device_id(device const uint* w, device const uint* deviceId,
+                                 device const uint* prevValid, device uint* validOut,
+                                 device float* out, constant EmbedDeviceParams& p,
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint tgToken[1];
+    if (tid == 0u) {
+        bool ok = !p.hasPrevValid || (prevValid[p.prevIdx] != 0u);
+        uint tok = ok ? deviceId[0] : 0xffffffffu;
+        tgToken[0] = (ok && tok < p.vocab) ? tok : 0xffffffffu;
     }
-    out[i.y*p.x+col]=f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint token = tgToken[0];
+    if (token == 0xffffffffu) {
+        if (p.first == 0u) {
+            if (tid == 0u) validOut[p.stepIdx] = 0u;
+            for (uint col = tid; col < p.h; col += 256u) out[col] = 0.f;
+        }
+        return;
+    }
+    if (token < p.first || token - p.first >= p.rows) return;
+    if (tid == 0u) validOut[p.stepIdx] = 1u;
+    device const uint* r = w + ulong(token - p.first) * row_words(p.codec, p.h);
+    for (uint col = tid; col < p.h; col += 256u)
+        out[col] = decode_embed_col(r, col, p.codec);
+}
+
+struct EmbedCacheParams {
+    uint h, codec, mask, numSlots, stepIdx, prevIdx, hasPrevValid, pad;
+};
+kernel void embed_cache_from_device_id(device const uint* cacheData,
+                                       device const EmbedHashEntry* hashTable,
+                                       device const uint* deviceId,
+                                       device const uint* prevValid,
+                                       device uint* validOut,
+                                       device float* out,
+                                       constant EmbedCacheParams& p,
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint tgSlot[1];
+    if (tid == 0u) {
+        uint found = 0xffffffffu;
+        bool ok = !p.hasPrevValid || (prevValid[p.prevIdx] != 0u);
+        uint token = ok ? deviceId[0] : 0xffffffffu;
+        if (ok && token != 0xffffffffu) {
+            uint idx = (token * 2654435761u) & p.mask;
+            for (uint step = 0u; step <= p.mask; ++step) {
+                EmbedHashEntry e = hashTable[(idx + step) & p.mask];
+                if (e.id == token) {
+                    if (e.slot < p.numSlots) found = e.slot;
+                    break;
+                }
+                if (e.id == 0xffffffffu) break;
+            }
+        }
+        tgSlot[0] = found;
+        validOut[p.stepIdx] = uint(found != 0xffffffffu);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint slot = tgSlot[0];
+    if (slot == 0xffffffffu) {
+        for (uint col = tid; col < p.h; col += 256u) out[col] = 0.f;
+        return;
+    }
+    device const uint* r = cacheData + ulong(slot) * row_words(p.codec, p.h);
+    for (uint col = tid; col < p.h; col += 256u)
+        out[col] = decode_embed_col(r, col, p.codec);
 }
 
 // p = width, gamma period, codec, OFFSET_NORM. A direct gamma also binds z.
@@ -1263,6 +1480,45 @@ kernel void argmax_finish(device const uint2* parts, device uint* ids, constant 
     if (!lane) ids[row]=best.x==0xffffffffu ? 0xffffffffu : best.x ? best.y : p.x;
 }
 
+kernel void argmax_shortlist(device const uint* logits, device const uint* vocabIds,
+                             device uint* out, constant uint& count,
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint2 tgBest[8];
+    uint2 best = uint2(0u, 0xffffffffu);
+    for (uint i = tid; i < count; i += 256u) {
+        uint bits = logits[i], magnitude = bits & 0x7fffffffu;
+        uint key = !magnitude ? 0x80000000u : (bits >> 31 ? ~bits : bits ^ 0x80000000u);
+        if (magnitude >= 0x7f800000u) key = 0xffffffffu;
+        best = best_pair(best, uint2(key, vocabIds[i]));
+    }
+    best = best_simd(best);
+    if (!lane) tgBest[sg] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        uint2 v = lane < 8u ? tgBest[lane] : uint2(0u, 0xffffffffu);
+        v = best_simd(v);
+        if (!lane) out[0] = v.x == 0xffffffffu ? 0xffffffffu : v.y;
+    }
+}
+
+kernel void argmax_shortlist_part(device const uint* logits, device const uint* vocabIds,
+                                  device uint2* parts, constant uint& count,
+                                  uint g [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    uint2 best = uint2(0u, 0xffffffffu);
+    uint end = min(count, (g + 1u) * 512u);
+    for (uint i = g * 512u + lane; i < end; i += 32u) {
+        uint bits = logits[i], magnitude = bits & 0x7fffffffu;
+        uint key = !magnitude ? 0x80000000u : (bits >> 31 ? ~bits : bits ^ 0x80000000u);
+        if (magnitude >= 0x7f800000u) key = 0xffffffffu;
+        best = best_pair(best, uint2(key, vocabIds[i]));
+    }
+    best = best_simd(best);
+    if (!lane) parts[g] = best;
+}
+
 kernel void moe_router_topk8(device const float* logits, device uint* ids,
                             device float* weights, device GpuRouteStats& stats,
                             device uint* rankedIds, device float* rankedWeights, constant uint4& params,
@@ -1300,18 +1556,19 @@ kernel void moe_router_topk8(device const float* logits, device uint* ids,
         if (l==k) { expert=id; chosen=peak; }
         kept+=peak;
     }
+    uint slot=l;
+    if (layer!=0xffffffffu) {
+        slot=0;
+        for (uint j=0;j<8;++j) slot+=simd_shuffle(expert,j)<expert;
+    }
     if (l<8) {
         float weight=chosen/kept;
         if (params.z) {
             rankedIds[8*t+l]=expert;
             rankedWeights[8*t+l]=weight;
         }
-        uint slot=l;
-        if (layer!=0xffffffffu) {
+        if (layer!=0xffffffffu)
             atomic_fetch_add_explicit(&stats.frequencies[layer][expert],1u,memory_order_relaxed);
-            slot=0;
-            for (uint j=0;j<8;++j) slot+=simd_shuffle(expert,j)<expert;
-        }
         ids[8*t+slot]=expert;
         weights[8*t+slot]=weight;
     }
