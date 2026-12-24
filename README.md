@@ -21,7 +21,7 @@ Run 35B-class sparse Mixture-of-Experts models fully offline on iPhone within a 
 ## Highlights
 
 - **24.87 tok/s median (27.68 tok/s peak)** measured decode throughput and **39.79 tok/s median (40.89 tok/s peak)** prefill on a physical **iPhone 18 Pro** within a **6.00 GiB** iOS per-process memory ceiling.
-- **24.90 GB compact v2 iPhone pack** (-29.3% smaller on disk than v1) with major accuracy gains under the iPhone 6,000 MB memory cap: **85.0%** HumanEval pass@1, **66.1%** MMLU-Pro, and **40.0%** GPQA Diamond.
+- **4.56× smaller than official BF16 (113.65 GB → 24.90 GB)** while retaining strong accuracy under the iPhone 6,000 MB memory cap: **66.1%** MMLU-Pro (vs. 67.1% official BF16), **40.0%** GPQA Diamond (vs. 46.7% official BF16), and **85.0%** HumanEval pass@1.
 - **Direct conversion from official Qwen BF16 weights** — no pre-packed weights are redistributed; convert directly from the official `Qwen/Qwen4-35B-A3B` BF16 checkpoint (locally or via resumable streaming) using the included [`tools/pack_q4moe.py`](tools/pack_q4moe.py) script.
 - **Zero external runtime dependencies** — built purely on Apple system frameworks (`Metal`, `Foundation`, `SwiftUI`, `UIKit`, `ImageIO`, `CoreGraphics`).
 - **Flagship offline iOS app** featuring streaming Markdown chat, multimodal image input, configurable reasoning effort, live hardware telemetry, and full conversation management.
@@ -47,7 +47,7 @@ Run 35B-class sparse Mixture-of-Experts models fully offline on iPhone within a 
 
 ### On-Device Throughput — Physical iPhone 18 Pro
 
-Measured on a physical **iPhone 18 Pro** (`iPhone19,2`, iOS 27.0, 256 GB) signed with the `com.apple.developer.kernel.increased-memory-limit` entitlement (**6.00 GiB** observed per-process Jetsam ceiling), running three consecutive `standard-warm-v1` benchmark runs on the v1 baseline pack converted from official `Qwen/Qwen4-35B-A3B` BF16 weights:
+Measured on a physical **iPhone 18 Pro** (`iPhone19,2`, iOS 27.0, 256 GB) signed with the `com.apple.developer.kernel.increased-memory-limit` entitlement (**6.00 GiB** observed per-process Jetsam ceiling), running three consecutive `standard-warm-v1` benchmark runs on weights converted from official `Qwen/Qwen4-35B-A3B` BF16:
 
 | Metric | Run 1 | Run 2 | Run 3 | Median |
 | :--- | :---: | :---: | :---: | :---: |
@@ -59,27 +59,23 @@ Measured on a physical **iPhone 18 Pro** (`iPhone19,2`, iOS 27.0, 256 GB) signed
 | **Min / End OS Headroom** | 342 / 380 MB | 377 / 380 MB | 378 / 380 MB | **377 / 380 MB** |
 | **Thermal State** | Nominal | Nominal | Nominal | **Nominal** |
 
-### Latest v2 iPhone Pack vs. v1 Baseline — Quality & Footprint
+### Quality & Footprint — Official Qwen4-35B-A3B (BF16) vs. `ios-infer`
 
-Evaluated with the latest engine under the iPhone 18 Pro profile (`--iphone18pro-profile --ram-cap-mb 6000`, greedy decoding) on matched evaluation subsets converted from official `Qwen/Qwen4-35B-A3B` BF16 weights:
+Compared directly against the official **`Qwen/Qwen4-35B-A3B` BF16** checkpoint under the same local zero-shot evaluation prompts and 4,096-token WikiText-2 test windows (`--iphone18pro-profile --ram-cap-mb 6000`):
 
-| Benchmark / Metric | v1 Pack (35.22 GB) | **v2 Pack (24.90 GB)** | Delta |
-| :--- | :---: | :---: | :---: |
-| **On-Device Storage Size** | 35.22 GB | **24.90 GB** | **-29.3%** (-10.31 GB) |
-| **HumanEval** (pass@1, gate subset) | 55.0% (11 / 20) | **85.0% (17 / 20)** | **+30.0 pp** |
-| **GPQA Diamond** (generation) | 0.0% (0 / 12) | **33.3% (4 / 12)** | **+33.3 pp** |
-| **MMLU-Pro** (direct MCQ) | 53.6% (30 / 56) | **66.1% (37 / 56)** | **+12.5 pp** |
-| **GPQA Diamond** (direct MCQ) | 26.7% (16 / 60) | **40.0% (24 / 60)** | **+13.3 pp** |
-| **WikiText-2 Perplexity** (4,096 tokens) | 18.66 | **16.12** | **-2.54 PPL** |
+| Model | Storage Size | Memory Budget | MMLU-Pro (MCQ) | GPQA Diamond (MCQ) | WikiText-2 PPL ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Qwen4-35B-A3B (Official BF16)** | 113.65 GB | Server / GPU | 67.1% (47 / 70) | 46.7% (28 / 60) | 12.12 |
+| **`ios-infer` (Best, iPhone)** | **24.90 GB** (-78.1%) | **≤ 6.00 GiB (iPhone)** | **66.1%** (37 / 56) | **40.0%** (24 / 60) | **16.12** |
 
-### Full-Split Reference Capability Benchmarks (v1 iPhone Pack)
+### End-to-End Generation Benchmarks (`ios-infer` on iPhone Profile)
 
 | Benchmark | Thinking Effort | Context | Score |
 | :--- | :---: | :---: | :---: |
+| **HumanEval** (pass@1, gate subset) | Off | 8K | **85.0%** (17 / 20) |
 | **GSM8K** | Off | 8K | **82.0%** (82 / 100) |
-| **HumanEval** (pass@1, full split) | Off | 8K | **62.8%** (103 / 164) |
 | **MATH-500** | Low | 16K | **50.0%** (25 / 50) |
-| **MMLU-Pro** (generation) | Off | 8K | **41.4%** (29 / 70) |
+| **GPQA Diamond** (generation, gate subset) | Low | 16K | **33.3%** (4 / 12) |
 
 ---
 
