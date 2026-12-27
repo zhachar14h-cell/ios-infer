@@ -86,6 +86,10 @@ typedef void (^ NS_SWIFT_UI_ACTOR Q4Completion)(Q4TelemetrySnapshot * _Nullable 
 - (void)runStandardBenchmarkInDocuments:(NSURL *)documents progress:(Q4Progress)progress
                              completion:(Q4Completion)completion
     NS_SWIFT_NAME(benchmark(documents:progress:completion:));
+// Chat benchmark progress carries the stage label in delta and no token ID.
+- (void)runChatBenchmarkInDocuments:(NSURL *)documents progress:(Q4Progress)progress
+                         completion:(Q4Completion)completion
+    NS_SWIFT_NAME(chatBenchmark(documents:progress:completion:));
 - (void)readTelemetry:(void (^ NS_SWIFT_UI_ACTOR)(Q4TelemetrySnapshot *))completion NS_SWIFT_NAME(readTelemetry(_:));
 
 #ifdef Q4IOS_TESTING

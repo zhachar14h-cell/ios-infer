@@ -107,7 +107,6 @@ void require(id object,NSError* error,const char* name) {
                                          (error ? error.localizedDescription.UTF8String : "failed"));
 }
 id<MTLLibrary> visionLibrary(id<MTLDevice> device,id<MTLLibrary> lib) {
-    // MetalContext already tried the bundle's default.metallib.
     if ([lib newFunctionWithName:@"q4v_linear"]) return lib;
     NSString* path=[NSBundle.mainBundle pathForResource:@"qwen4_vision" ofType:@"metal"];
     if (!path) path=@"src/shaders/qwen4_vision.metal";

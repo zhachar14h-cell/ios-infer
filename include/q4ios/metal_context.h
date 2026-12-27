@@ -63,6 +63,8 @@ public:
     explicit MetalContext(const std::filesystem::path& source = "src/shaders/qwen4_kernels.metal",
                           std::shared_ptr<GpuGate> gate = {});
     void* device() const; // borrowed id<MTLDevice>
+    std::string librarySource() const;
+    bool usedPrecompiledLibrary() const;
     bool hasNeuralAccelerators() const;
     bool hasSimdgroupMatrix() const;
     std::string gpuFamilyName() const;

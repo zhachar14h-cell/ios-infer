@@ -98,6 +98,36 @@ private enum ContextWindow: UInt32, CaseIterable {
     case k8 = 8192, k32 = 32768, k64 = 65536, k128 = 131072
 }
 
+private enum BenchmarkMode: String, CaseIterable {
+    case realisticChat = "Realistic Chat"
+    case syntheticRoofline = "Synthetic Roofline"
+}
+
+private struct TurnSummary: Decodable, Identifiable, Sendable {
+    struct Telemetry: Decodable, Sendable {
+        struct Phase: Decodable, Sendable {
+            let tokS: Double
+        }
+        let prefill, decode: Phase
+    }
+
+    let id, label: String
+    let ttftMs: Double
+    let reusedTokens: UInt64
+    let telemetry: Telemetry
+}
+
+private struct ChatBenchmarkReport: Decodable, Sendable {
+    let wallSeconds: Double
+    let turns: [TurnSummary]
+
+    static func read(_ url: URL) throws -> Self {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Self.self, from: Data(contentsOf: url))
+    }
+}
+
 private struct Settings {
     var context = ContextWindow.k32
     var reusePrefix = true
@@ -161,6 +191,9 @@ private final class Session: ObservableObject {
     @Published private(set) var folder = UserDefaults.standard.string(forKey: "modelFolder") ?? defaultFolder
     @Published private(set) var inspection: Q4ModelInspection?
     @Published private(set) var stats: Q4TelemetrySnapshot?
+    @Published var benchmarkMode = BenchmarkMode.realisticChat
+    @Published private(set) var benchmarkStage = ""
+    @Published private(set) var chatBenchmarkReport: ChatBenchmarkReport?
     @Published private(set) var report: URL?
     var idle: Bool { activity == .idle }
     var running: Bool { activity == .replying || activity == .benchmarking }
@@ -208,7 +241,7 @@ private final class Session: ObservableObject {
         folder = name
         UserDefaults.standard.set(name, forKey: "modelFolder")
         inspection = nil
-        report = nil
+        clearBenchmark()
         inspect()
     }
 
@@ -235,6 +268,7 @@ private final class Session: ObservableObject {
 
     func unload() {
         guard idle, loaded else { return }
+        clearBenchmark()
         activity = .unloading
         engine.unload { [weak self] in
             guard let self else { return }
@@ -501,17 +535,48 @@ private final class Session: ObservableObject {
         }
     }
 
+    private func clearBenchmark() {
+        report = nil
+        chatBenchmarkReport = nil
+        benchmarkStage = ""
+    }
+
+    private func readChatReport(_ url: URL) {
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try ChatBenchmarkReport.read(url) }
+            }.value
+            guard report == url else { return }
+            do { chatBenchmarkReport = try result.get() }
+            catch { problem = "Couldn’t read the chat benchmark. \(error.localizedDescription)" }
+        }
+    }
+
     func benchmark() {
         guard idle, loaded else { return }
-        report = nil
+        clearBenchmark()
         activity = .benchmarking
-        engine.benchmark(documents: .documentsDirectory) { [weak self] _, _, value in
-            self?.stats = value
-        } completion: { [weak self] snapshot, url, cancelled, error in
+        let mode = benchmarkMode
+        let progress: Q4Progress = { [weak self] _, stage, value in
+            guard let self, !self.stopping else { return }
+            self.stats = value
+            if self.benchmarkStage != stage { self.benchmarkStage = stage }
+        }
+        let completion: Q4Completion = { [weak self] snapshot, url, cancelled, error in
             guard let self else { return }
+            self.benchmarkStage = ""
             if let snapshot { self.stats = snapshot }
-            if !cancelled { self.report = url }
+            if !cancelled, let url {
+                self.report = url
+                if mode == .realisticChat { self.readChatReport(url) }
+            }
             self.finish(error)
+        }
+        switch mode {
+        case .realisticChat:
+            engine.chatBenchmark(documents: .documentsDirectory, progress: progress, completion: completion)
+        case .syntheticRoofline:
+            engine.benchmark(documents: .documentsDirectory, progress: progress, completion: completion)
         }
     }
 
@@ -1502,16 +1567,25 @@ private struct TelemetryView: View {
                     }
                 }
                 Section {
+                    Picker("Mode", selection: $session.benchmarkMode) {
+                        ForEach(BenchmarkMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(session.activity == .benchmarking)
                     if session.activity == .benchmarking {
                         HStack {
                             ProgressView().controlSize(.small)
-                            Text("Running benchmark…")
+                            Text(session.benchmarkStage.isEmpty ? "Running benchmark…" : "Running \(session.benchmarkStage)…")
                             Spacer()
                             StopButton()
                         }
                     } else {
                         Button(action: session.benchmark) {
-                            Label("Run Standard Roofline Benchmark", systemImage: "speedometer")
+                            Label(session.benchmarkMode == .realisticChat
+                                  ? "Run Realistic Chat Benchmark" : "Run Synthetic Roofline Benchmark",
+                                  systemImage: "speedometer")
                         }
                         .disabled(!session.loaded || !session.idle)
                     }
@@ -1523,9 +1597,28 @@ private struct TelemetryView: View {
                     }
                     if !session.loaded { Button("Open Models") { session.tab = 2 } }
                 } header: {
-                    Text("Standard benchmark")
+                    Text("\(session.benchmarkMode.rawValue) benchmark")
                 } footer: {
-                    Text("A warm-up and a measured run use 128 input IDs and up to 12 greedy outputs. The report is saved in Documents/benchmarks. The roofline is a bandwidth estimate.")
+                    if session.benchmarkMode == .realisticChat {
+                        Text("After warmup, four English and Chinese turns measure time to first token (TTFT), prefix reuse and the switch from Off to Low thinking. Reports are saved in Documents/benchmarks.")
+                    } else {
+                        Text("For historical comparisons, warmup and the measured run each use 128 input IDs and up to 12 greedy outputs. The roofline is a bandwidth estimate. Reports are saved in Documents/benchmarks.")
+                    }
+                }
+                if let report = session.chatBenchmarkReport {
+                    Section("Chat benchmark breakdown") {
+                        LabeledContent("Total wall time", value: "\(number(report.wallSeconds, digits: 2)) s")
+                        ForEach(report.turns) { turn in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(turn.label).font(.subheadline.weight(.medium))
+                                Text("TTFT \(number(turn.ttftMs)) ms · \(turn.reusedTokens.formatted()) tokens reused")
+                                Text("Prefill \(number(turn.telemetry.prefill.tokS)) tok/s · Decode \(number(turn.telemetry.decode.tokS)) tok/s")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .font(.footnote)
+                            .padding(.vertical, 2)
+                        }
+                    }
                 }
             }
             .navigationTitle("Telemetry")

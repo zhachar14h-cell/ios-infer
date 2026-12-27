@@ -16,6 +16,15 @@ struct ModelOptions {
     std::vector<HotExpert> ranking; // explicit ranking overrides hot-<generation>.tsv
     std::optional<uint64_t> guardBytes; // unset uses the profile's default pool guard
     std::shared_ptr<GpuGate> gpuGate;
+    std::filesystem::path prefixCacheDir;
+    uint64_t prefixCacheMaxBytes=2ull<<30;
+    uint32_t prefixCacheMinTokens=1;
+    MoeRouteConfig moeRoute{};
+    PleMode pleMode = PleMode::Full;
+    uint32_t pleTopK = 4096;
+    std::vector<uint32_t> plePreloadRows;
+    bool pleResidentOnly = false;
+    bool collectRoutingHist = false;
     void configureRanking(ExpertStreamer&, const ModelFiles&, const std::filesystem::path&) const;
 };
 
@@ -31,6 +40,8 @@ struct RooflinePhase {
     double wallMsPerTok=0, hostOverheadMsPerTok=0, hostOverheadPct=0;
     double residentMB=0, footprintMB=0;
     double serialTokPerSec=0, adjustedTokPerSec=0, serialPct=0, adjustedPct=0;
+    uint64_t activeExperts = 0;
+    double meanActiveK = 0, coldFlashMBPerTok = 0, dramRoutedMBPerTok = 0;
 };
 
 struct RooflineTelemetry {
@@ -40,6 +51,9 @@ struct RooflineTelemetry {
     uint64_t kvBytes=0, ssmBytes=0, convBytes=0, cacheBytes=0, replayBytes=0;
     uint32_t ssmSlots=0;
     uint64_t contextTokens=0, reusedTokens=0;
+    bool prefixCacheHit=false, prefixCacheSaved=false;
+    double prefixCacheLoadSeconds=0, prefixCacheSaveSeconds=0;
+    uint64_t prefixCacheReadBytes=0, prefixCacheWriteBytes=0;
     uint64_t emitted=0, steps=0, proposed=0, accepted=0, rejected=0, verified=0, rebased=0;
     uint32_t ngramDraftDepth=0;
     uint64_t ngramProposed=0, ngramAccepted=0;
@@ -49,21 +63,32 @@ struct RooflineTelemetry {
     double meanAccepted=0, meanProgress=0, b1TokPerSec=0, mtpTokPerSec=0;
     double peakRssMB=0, peakFootprintMB=0, minAvailableMB=-1, availableMB=-1, capMB=0, resizeSeconds=0;
     bool noCache=false, prefetch=false, segmented=false, iphone18Pro=false;
+    uint32_t moeTopK = 8, moeAdaptiveMinK = 2, pleTopK = 4096;
+    double moeAdaptiveMass = 0;
+    PleMode pleMode = PleMode::Full;
+    uint64_t pleResidentBytes = 0;
     std::string json() const;
+};
+struct RoutingHistogram {
+    uint32_t layers = 0, mtpLayers = 0, experts = 0;
+    uint64_t totalRoutes = 0, totalActiveExperts = 0;
+    std::vector<uint64_t> counts; // [(layers + mtpLayers) * experts], layer-major
+    static RoutingHistogram empty(const Header&);
+    void accumulate(const GpuRouteStats&);
 };
 struct Generation {
     std::vector<uint32_t> tokens;
     RooflineTelemetry telemetry;
 };
 
-enum class Pressure { Normal, Reduce, Critical };
+enum class Pressure { Normal, Reduce, Critical, ThermalCritical };
 struct GenerationControl {
     std::optional<bool> prefetch;
     bool reusePrefix=false;
     std::optional<uint32_t> contextLimit;
     // interruptFill is also polled between small batches of pool allocations.
     std::function<bool()> cancelled, interruptFill;
-    // A warning drops the pre-reply snapshot independently of thermal throttling.
+    // A confirmed memory warning drops the pre-reply snapshot independently of thermal throttling.
     std::function<bool()> memoryWarning;
     std::function<Pressure(double availableMB)> pressure;
     // Only new, committed IDs. Empty for prefill updates. Spans are borrowed.
@@ -97,9 +122,13 @@ public:
     Generation generate(std::span<const uint32_t> prompt, std::span<const VisualAttachment> visuals,
                         uint32_t maxTokens, uint32_t mtp=0, const Sampling& = {}, const GenerationControl& = {});
     // Idle only, on the same owner thread as generate().
+    bool savePrefixToDisk(const std::filesystem::path& path) const;
+    bool loadPrefixFromDisk(const std::filesystem::path& path);
     void resetCache();
     uint32_t allocatedCapacity() const;
     void releaseHotExperts();
+    RoutingHistogram routingHistogram() const;
+    void resetRoutingHistogram();
     std::vector<HotExpert> calibrate(std::span<const std::vector<uint32_t>> prompts);
 private:
     struct Impl;

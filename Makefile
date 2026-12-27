@@ -7,15 +7,19 @@ PYTHON := python3
 
 ENGINE := src/format.cpp src/io_streamer.cpp src/metal_context.mm \
           src/kernels.mm src/tokenizer.mm src/vision.mm \
-          src/model.mm src/mtp_speculative.mm
+          src/model.mm src/prefix_cache.cpp src/mtp_speculative.mm
 BRIDGE_DIR := ios/Qwen4iOSApp
-CLI_OBJECTS := $(patsubst src/%,build/cli/%.o,$(basename $(ENGINE))) build/cli/cli_main.o
+ENGINE_OBJECTS := $(patsubst src/%,build/cli/%.o,$(basename $(ENGINE)))
+CLI_OBJECTS := $(ENGINE_OBJECTS) build/cli/cli_main.o
+SERVER_OBJECTS := $(ENGINE_OBJECTS) build/cli/q4ios_server_worker.o
 
-.PHONY: all cli metal-check ios-check xcodeproj clean
+.PHONY: all cli server metal-check ios-check xcodeproj clean
 
 all: cli
 
 cli: build/q4ios-cli
+
+server: build/q4ios-server
 
 build/cli:
 	mkdir -p $@
@@ -23,15 +27,19 @@ build/cli:
 build:
 	mkdir -p $@
 
-$(CLI_OBJECTS): Makefile
+$(CLI_OBJECTS) $(SERVER_OBJECTS): Makefile
 build/cli/%.o: src/%.cpp | build/cli
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(OPT_FLAGS) -c $< -o $@
 build/cli/%.o: src/%.mm | build/cli
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(OPT_FLAGS) -c $< -o $@
+build/cli/q4ios_server_worker.o: tools/q4ios_server_worker.mm | build/cli
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(OPT_FLAGS) -c $< -o $@
 build/q4ios-cli: $(CLI_OBJECTS)
 	$(CXX) $^ $(LDLIBS) -o $@
+build/q4ios-server: $(SERVER_OBJECTS)
+	$(CXX) $^ $(LDLIBS) -o $@
 
--include $(CLI_OBJECTS:.o=.d)
+-include $(CLI_OBJECTS:.o=.d) build/cli/q4ios_server_worker.d
 
 metal-check: | build
 	@set -e; if xcrun --sdk macosx metal -v >/dev/null 2>&1; then \

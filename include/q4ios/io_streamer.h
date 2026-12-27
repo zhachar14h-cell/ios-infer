@@ -83,7 +83,7 @@ public:
     std::size_t embedCacheBytes() const;
     void gatherEmbeddings(std::span<const uint32_t> ids, std::span<std::byte> dst) const;
     void warmEmbeddings(std::span<const uint32_t> ids) const;
-    void prewarmTopRows(uint32_t count = 4096) const;
+    void prewarmTopRows(uint32_t count = 24576) const;
     // Hold the lease through GPU retirement. A cache miss cannot replace
     // either the packed rows or their hash entries while a reader is active.
     std::shared_ptr<void> leaseEmbeddings() const;
@@ -134,6 +134,7 @@ struct HotLayerSnapshot {
     View layerTable;
     std::span<const MetalBuffer> resources;
     bool fullyPinned;
+    bool hasHotRouted = false;
     // Keeps this layer's table and indirect resources immutable until the
     // last command that reads them retires. Other layers remain mutable.
     std::shared_ptr<void> lease;
@@ -162,6 +163,10 @@ public:
     // Pass zero once all planned KV and tile buffers are live.
     void setPendingBytes(uint64_t bytes);
     void setExtraBytes(uint64_t bytes);
+    // Direct Decoder prefill calls can also occur in a decode-sized pool.
+    // Freezing preserves its dynamic entries and their reference bits.
+    void setClockFrozen(bool frozen);
+    bool clockFrozen() const;
     // Explicit phase boundary. Refuses to free still-held hot slots.
     std::size_t resize(Phase, std::size_t maximum = SIZE_MAX,
                        const std::function<bool()>& interrupt = {});
@@ -179,24 +184,33 @@ private:
 };
 
 using PleRows = std::array<uint64_t, 16>;
+enum class PleMode : uint8_t { Full = 0, Zero = 1, CacheOnly = 2, TopFreqK = 3 };
+const char* pleModeName(PleMode);
+
 struct PleStats {
     // Hits and misses count requested rows before deduplication. diskBytes
     // counts successful pread payloads, including cold-mode window padding.
-    uint64_t hits, misses, diskBytes;
+    uint64_t hits = 0, misses = 0, diskBytes = 0, bypassed = 0;
 };
 class PleStreamer {
 public:
     PleStreamer(const ModelFiles&, const MetalContext&, unsigned ioSplit = 4, unsigned slots = 6,
-                bool noCache = false);
+                bool noCache = false, PleMode mode = PleMode::Full, uint32_t topK = 4096);
     unsigned slotCount() const;
     ~PleStreamer();
+    PleMode mode() const;
+    uint32_t topK() const;
+    void recordBypass(uint64_t rows);
+    // Startup only. Resident rows survive cache eviction and do not count as inference I/O.
+    void prewarm(std::span<const uint32_t> rowIds, bool residentOnly = false);
+    uint64_t residentBytes() const;
     // Call at token entry. The caller supplies the two raw history IDs in
     // newest-first order, initialized to text EOS at a segment boundary.
     PleRows rows(uint32_t token, uint32_t previous, uint32_t older) const;
     ReadTicket tokenEntry(uint32_t token, uint32_t previous, uint32_t older);
     ReadTicket gather(const PleRows&); // contiguous encoded rows in head order
     // One staging ticket per token. A wave must fit in the staging ring.
-    void lookup(std::span<const PleRows>, std::span<ReadTicket>);
+    void lookup(std::span<const PleRows>, std::span<ReadTicket>, std::span<const uint32_t> tokens = {});
     PleStats pleStats() const;
 private:
     struct Impl;

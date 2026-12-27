@@ -32,10 +32,13 @@ import uuid
 
 import numpy as np
 
+import fit_affine
+
 from audit_layout import (BF16, CORE_MODES, ENTRY, I64, MIXED_CORES, MIXED_Q4, PAGE, PREFIX, RANK,
+                          Q6, Q8, Q8_SENS_Q6_BULK,
                           align, encoding, fit_q2, norm_flags)
 from fetch_refs import HF, REV, PROXY
-from qwen4_schema import (BASE, HASH_NAMES, MINI, PLE, REAL, REF, ROOT, audit_checkpoint,
+from qwen4_schema import (BASE, Config, HASH_NAMES, MINI, PLE, REAL, REF, ROOT, audit_checkpoint,
                           hash_parameters, schema, table_rows, visual_schema)
 
 CORE, ROUTED, TABLE = 1, 2, 3
@@ -46,8 +49,11 @@ PACK_NAMES = {**NAMES, VISUAL: VISUAL_NAME}
 FP16, Q2, Q3, Q4, PLE_I8, PLE_Q4, FP32 = 1, 3, 4, 5, 6, 7, 9
 CODECS = {'q2_5': Q2, 'q3_5': Q3, 'q4_25': Q4, 'bf16': BF16, 'fp32': FP32}
 UNITS = {FP16: (1, 2), I64: (1, 8), Q2: (64, 20), Q3: (64, 28),
-         Q4: (128, 68), PLE_I8: (128, 144), PLE_Q4: (128, 80), BF16: (1, 2), FP32: (1, 4)}
+         Q4: (128, 68), Q6: (64, 52), Q8: (64, 68),
+         PLE_I8: (128, 144), PLE_Q4: (128, 80), BF16: (1, 2), FP32: (1, 4)}
 AFFINE = (Q2, Q3, Q4)
+HC_UP = '.input_mix_weight_up.weight'
+HC_UP_LIMITS = {'q8_0': 127, 'q6': 31}
 HASH_KEYS = {PLE + name for name in HASH_NAMES}
 # Pinned verbatim inputs from the Phase 1 snapshot. Synthetic generation is offline.
 CONFIG_SHA = bytes.fromhex('14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba')
@@ -191,12 +197,135 @@ class VisualPlan:
         self.files = {VISUAL: file}
 
 
+def factor_group_hessians(H, damp, *, ridge_floor=0.):
+    """Factor (..., 64, 64) Hessians in FP64. Damping affects only U.
+
+    A positive ridge_floor adds the empirical-Bayes prior covariance to h_score
+    so rank-deficient expert slices have rank 64 in quad_loss and the 2x2 (s, b)
+    least-squares fit. With zero floor, h_score is bit-identical to h in FP32.
+    """
+    h = np.asarray(H, dtype=np.float64)
+    require(h.shape[-2:] == (64, 64) and h.size and np.isfinite(h).all(), 'invalid group Hessian')
+    require(np.isfinite(damp) and damp >= 0, 'invalid Hessian damping')
+    h = .5*(h+h.swapaxes(-1, -2))
+    diag = h.diagonal(axis1=-2, axis2=-1)
+    require((diag >= 0).all(), 'negative Hessian diagonal')
+    perm = np.argsort(-diag, axis=-1, kind='stable').astype('<i4')
+    floors = np.broadcast_to(ridge_floor, h.shape[:-2])
+    require(np.isfinite(floors).all() and (floors >= 0).all(), 'invalid Hessian ridge floor')
+    u = np.empty(h.shape, dtype='<f4')
+    eye = np.eye(64)
+    for idx in np.ndindex(h.shape[:-2]):
+        p = perm[idx]
+        hp = h[idx][np.ix_(p, p)]
+        mean = np.trace(hp)/64
+        if mean <= 0:
+            u[idx] = (1.0 / math.sqrt(floors[idx])) * eye if floors[idx] > 0 else eye
+            continue
+        ridge = max(damp*mean, floors[idx], 1e-12)
+        for attempt in range(16):
+            try:
+                L = np.linalg.cholesky(hp + ridge*eye)
+                linv = np.linalg.solve(L, eye)
+                inv = linv.T @ linv
+                u[idx] = np.linalg.cholesky(.5*(inv+inv.T)).T
+                break
+            except np.linalg.LinAlgError:
+                if attempt == 15:
+                    raise
+                ridge = max(2*ridge, 1e-7*mean)
+    # Skip the addition at zero floor to preserve signed zeros.
+    h_score = h + floors[..., None, None] * eye if floors.any() else h
+    return np.ascontiguousarray(h_score, dtype='<f4'), np.ascontiguousarray(perm), u
+
+
+def checked_factors(factors, shape):
+    """Validate every extent before exposing raw contiguous pointers to ctypes."""
+    h, p, u = (np.asarray(a) for a in factors)
+    e, _, cols = shape
+    dims = (cols//64, 64, 64)
+    require(h.shape in (dims, (e, *dims)) and p.shape == h.shape[:-1] and u.shape == h.shape,
+            'invalid activation Hessian shapes')
+    require(p.dtype.kind in 'iu' and np.array_equal(np.sort(p, axis=-1),
+            np.broadcast_to(np.arange(64), p.shape)), 'invalid Hessian permutation')
+    h, p, u = (np.ascontiguousarray(a, dtype=t) for a, t in zip((h, p, u), ('<f4', '<i4', '<f4')))
+    diag = h.diagonal(axis1=-2, axis2=-1)
+    require(np.isfinite(h).all() and (diag >= 0).all() and np.array_equal(h, h.swapaxes(-1, -2))
+            and (np.diff(np.take_along_axis(diag, p, axis=-1), axis=-1) <= 0).all(),
+            'invalid Hessian or act_order')
+    require(np.isfinite(u).all() and (u.diagonal(axis1=-2, axis2=-1) > 0).all()
+            and not np.tril(u, -1).any(), 'invalid Hessian Cholesky factor')
+    return h, p, u
+
+
+def load_hessians(path, shapes):
+    """NPZ keys are STACK.H, STACK.perm, STACK.U or STACK[.H] + [STACK.]damp.
+    A directory manifest maps each STACK to a relative NPZ with keys H/perm/U
+    or H/damp. It can also map to {"file": "...npz", "damp": 0.01}.
+    """
+    path = Path(path)
+    stacks = {}
+    metadata = hashlib.sha256(b'q2-hessian-v1')
+
+    def load(name, data, prefix='', damp=.01):
+        require(name in shapes and '.mlp.experts.' in name, 'unknown expert stack '+name)
+        key = prefix+'H' if prefix+'H' in data else name
+        require(key in data, 'missing H for '+name)
+        h = data[key]
+        if prefix+'perm' in data or prefix+'U' in data:
+            require(prefix+'perm' in data and prefix+'U' in data, 'incomplete factors for '+name)
+            factors = h, data[prefix+'perm'], data[prefix+'U']
+        else:
+            damping = data[prefix+'damp'] if prefix+'damp' in data else data.get('damp', damp)
+            factors = factor_group_hessians(h, float(np.asarray(damping).item()))
+        stacks[name] = checked_factors(factors, shapes[name])
+        metadata.update(name.encode())
+        for a in stacks[name]:
+            metadata.update(memoryview(a).cast('B'))
+
+    if path.is_dir():
+        manifest = (path/'manifest.json').read_bytes()
+        metadata.update(manifest)
+        mapping = json.loads(manifest)
+        for name, spec in sorted(mapping.get('stacks', mapping).items()):
+            if isinstance(spec, str):
+                spec = {'file': spec}
+            filename = (path/spec['file']).resolve()
+            require(path.resolve() in filename.parents, 'Hessian path outside manifest directory')
+            with np.load(filename, allow_pickle=False) as data:
+                load(name, data, damp=spec.get('damp', .01))
+    else:
+        metadata.update(digest(path))
+        with np.load(path, allow_pickle=False) as data:
+            names = {key if key in shapes else key.rsplit('.', 1)[0] for key in data.files if key != 'damp'}
+            for name in sorted(names):
+                load(name, data, name+'.')
+    require(stacks, 'empty activation Hessians')
+    return stacks, metadata.digest()
+
+
+def expert_factors(factors, e):
+    if factors is not None and factors[0].ndim == 4:
+        return tuple(a[e] for a in factors)
+    return factors
+
+
 class Plan:
     def __init__(self, c=REAL, core=Q3, routed=Q2, ple=PLE_I8, layers=None, *,
-                 quant_mode=None, act_scales=None):
+                 quant_mode=None, act_scales=None, act_hessians=None, hc_up_sim='none'):
         self.config = c
+        self.dynamic = core == Q8_SENS_Q6_BULK
+        require(routed in AFFINE or (c == MINI and routed in (FP32, BF16)), 'unsupported routed codec')
         self.shapes = schema(c)
-        self.refine = core in MIXED_CORES if quant_mode is None else quant_mode == 'ls'
+        require(hc_up_sim == 'none' or hc_up_sim in HC_UP_LIMITS, 'invalid HC_up simulation')
+        self.hc_up_sim = hc_up_sim
+        calibrated = act_hessians is not None or act_scales is not None
+        self.refine = (core in MIXED_CORES or calibrated) if quant_mode is None else quant_mode == 'ls'
+        self.act_hessians = {}
+        self.hessian_digest = None
+        if act_hessians is not None:
+            require(self.refine and routed == Q2, '--act-hessians requires Q2_5 experts and LS')
+            self.act_hessians, self.hessian_digest = load_hessians(act_hessians, self.shapes)
         self.act_scales = {}
         if act_scales is not None:
             require(self.refine and routed == Q2, '--act-scales requires Q2_5 experts and LS')
@@ -205,8 +334,9 @@ class Plan:
                 for name in data.files:
                     require(name in self.shapes and '.mlp.experts.' in name, 'unknown expert stack '+name)
                     w = np.ascontiguousarray(data[name], dtype='<f8')
-                    require(w.shape == (self.shapes[name][-1],) and np.isfinite(w).all()
-                            and (w >= 0).all() and w.any(), 'invalid activation scales for '+name)
+                    cols = self.shapes[name][-1]
+                    require(w.shape in ((cols,), (c.experts, cols)) and np.isfinite(w).all()
+                            and (w >= 0).all() and w.any(axis=-1).all(), 'invalid activation scales for '+name)
                     self.act_scales[name] = w
         self.layers = c.layers if layers is None else layers
         self.reachable = sum(hash_parameters(c)['ngram_heads_vocab_sizes'])
@@ -298,7 +428,7 @@ def local_header(path):
         return header
 
 
-def checkpoint(plan, local_dir=None):
+def checkpoint(plan, local_dir=None, *, routed_only=False):
     root = REF if local_dir is None else local_dir
     require(root.is_dir(), 'missing checkpoint directory '+str(root))
     for name, expected in [('config.json', CONFIG_SHA), ('model.safetensors.index.json', INDEX_SHA)]:
@@ -327,6 +457,10 @@ def checkpoint(plan, local_dir=None):
         require(len(weights) == TENSOR_COUNT and len(visual) == VISUAL_COUNT and
                 weights.keys() == shapes.keys() and plan.spans.keys() == plan.shapes.keys(), 'coverage')
         names = hashes.keys()
+        if routed_only:
+            names = {weights[k] for k, span in plan.spans.items() if span.role == ROUTED}
+            lines = inventory.splitlines()
+            inventory = '\n'.join([lines[0]] + [line for line in lines[1:] if line.split('\t')[3] in names])+'\n'
     rows = ['name\tdtype\tshape\tshard\tdata_begin\tdata_end']
     sources, total = {}, 0
     for name in sorted(names):
@@ -362,8 +496,15 @@ def checkpoint(plan, local_dir=None):
         print(f'PASS {len(visual)} visual tensors in {len(sources)}/{len(hashes)} shards, '
               f'{total:,} source bytes including mixed shards.')
         return sources
-    require(total == index['metadata']['total_size'], 'wrong checkpoint size')
+    if not routed_only:
+        require(total == index['metadata']['total_size'], 'wrong checkpoint size')
     require('\n'.join(rows)+'\n' == inventory, 'inventory drift')
+    if routed_only:
+        for src in sources.values():
+            src.tensors = {k: v for k, v in src.tensors.items() if '.mlp.experts.' in k}
+        require({k for src in sources.values() for k in src.tensors} ==
+                {k for k, span in plan.spans.items() if span.role == ROUTED}, 'incomplete routed inventory')
+        return sources
     core, routed, ple = (sum(s.role == role for s in plan.spans.values()) for role in (CORE, ROUTED, TABLE))
     print(f'PASS {len(weights)}/{TENSOR_COUNT} tensors in {len(sources)} shards, '
           f'{total:,} source bytes. {core} core + {routed} expert stacks + {ple} PLE shards mapped, '
@@ -383,7 +524,7 @@ def text_shards(sources, report=False):
 
 
 @lru_cache(None)
-def q2_library():
+def q2_functions():
     # ctypes releases the GIL during independent group batches.
     src = Path(__file__).with_name('fit_q2.cpp')
     with tempfile.TemporaryDirectory(dir=Q2_BUILD_DIR.get()) as tmp:
@@ -391,11 +532,20 @@ def q2_library():
         subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++20', '-O3',
                         '-ffp-contract=off', '-shared', '-fPIC', str(src), '-o', str(lib)],
                        env=dict(os.environ, TMPDIR=tmp), check=True)
-        fn = ctypes.CDLL(str(lib)).fit_q2_batch
+        dll = ctypes.CDLL(str(lib))
+        fn = dll.fit_q2_batch
         fn.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                        ctypes.c_bool, ctypes.c_void_p, ctypes.c_size_t)
         fn.restype = ctypes.c_bool
-        return fn
+        hess = dll.fit_q2_hessian_batch
+        hess.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+                         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+        hess.restype = ctypes.c_bool
+        return fn, hess
+
+
+def q2_library():
+    return q2_functions()[0]
 
 
 @lru_cache(None)
@@ -403,18 +553,33 @@ def quant_workers():
     return ThreadPoolExecutor(min(os.cpu_count() or 1, 12))
 
 
-def pack_q2(groups, refine=False, weights=None):
-    fn = q2_library()
+def pack_q2(groups, refine=False, weights=None, hessians=None):
+    groups = np.ascontiguousarray(groups, dtype='<f8')
+    require(groups.ndim == 2 and groups.shape[1] == 64, 'invalid Q2 groups')
+    if hessians is not None:
+        fn = q2_functions()[1]
+        per_row = len(hessians[0])
+        dims = ((per_row, 64, 64), (per_row, 64), (per_row, 64, 64))
+        require(per_row and len(hessians) == 3 and
+                all(a.shape == shape and a.dtype == dtype and a.flags.c_contiguous
+                    for a, shape, dtype in zip(hessians, dims, ('<f4', '<i4', '<f4'))), 'invalid Q2 factors')
+        args = tuple(a.ctypes.data for a in hessians)
+    else:
+        fn = q2_library()
+        if weights is not None:
+            weights = np.ascontiguousarray(weights, dtype='<f8')
+            require(weights.ndim == 1 and weights.size and weights.size % 64 == 0, 'invalid Q2 weights')
+        per_row = len(weights)//64 if weights is not None else 1
+        args = refine, weights.ctypes.data if weights is not None else None
     out = np.empty((len(groups), 20), dtype=np.uint8)
-    per_row = len(weights)//64 if weights is not None else 1
     # Start each worker on a row boundary so the same diagonal applies to all rows.
-    batch = max(1, 1024//per_row)*per_row
-    diagonal = weights.ctypes.data if weights is not None else None
+    target = 256 if hessians is not None else 1024
+    batch = max(1, target//per_row)*per_row
 
     def fit(start):
         stop = min(len(groups), start+batch)
         if not fn(groups[start:].ctypes.data, stop-start, out[start:].ctypes.data,
-                  refine, diagonal, per_row):
+                  *args, per_row):
             raise ValueError('unrepresentable Q2_5 group')
 
     list(quant_workers().map(fit, range(0, len(groups), batch)))
@@ -457,7 +622,7 @@ def refine_affine(x, q, params, qmax):
         best[better] = error[better]
 
 
-def affine(values, codec, mini=False, *, pad_partial_group=False, refine=False, weights=None):
+def affine(values, codec, mini=False, *, pad_partial_group=False, refine=False, weights=None, hessians=None):
     group, unit = UNITS[codec]
     cols = values.shape[-1]
     tail = cols % group
@@ -472,14 +637,19 @@ def affine(values, codec, mini=False, *, pad_partial_group=False, refine=False, 
     elif mini and codec == Q4 and cols == 64:
         values = np.pad(values.reshape(-1, 64), ((0, 0), (0, 64)))
     require(values.shape[-1] % group == 0, 'affine group across rows')
+    if codec in (Q6, Q8):
+        require(hessians is None, 'use fit_affine.gptaq for full-width Cholesky')
+        return fit_affine.clip_ls(values, 6 if codec == Q6 else 8, weights).tobytes()
     x = np.ascontiguousarray(values, dtype='<f8').reshape(-1, group)
     require(np.isfinite(x).all(), 'nonfinite weights')
     if weights is not None:
         weights = np.ascontiguousarray(weights, dtype='<f8')
         require(codec == Q2 and weights.shape == (cols,) and np.isfinite(weights).all()
                 and (weights >= 0).all() and weights.any(), 'invalid Q2 column weights')
+    if hessians is not None:
+        require(codec == Q2 and len(hessians[0])*64 == cols, 'wrong Hessian group count')
     if codec == Q2:
-        return pack_q2(x, refine, weights)
+        return pack_q2(x, refine, weights, hessians)
     qmax = 7 if codec == Q3 else 15
     lo = x.min(axis=1)
     delta = x.max(axis=1) - lo
@@ -502,7 +672,9 @@ def affine(values, codec, mini=False, *, pad_partial_group=False, refine=False, 
     return result.tobytes()
 
 
-def ple_rows(values, codec):
+def ple_rows(values, codec, *, refine=False):
+    if codec == PLE_Q4 and refine:
+        return fit_affine.ple_q4(values).tobytes()
     if values.shape[-1] == 16:
         values = np.pad(values, ((0, 0), (0, 112)))
     x = values.astype('<f8').reshape(-1, 8, 16)
@@ -519,13 +691,40 @@ def ple_rows(values, codec):
     return out.tobytes()
 
 
-def encode(raw, codec, mini, *, visual=False, refine=False, weights=None):
+def widen_bf16(raw):
+    return (raw.astype('<u4') << 16).view('<f4')
+
+
+def sim_quantize_hc_up_bf16(values, mode, group_size=64):
+    """Return v1-compatible BF16 bytes and the pre-BF16 FP32 reconstruction."""
+    require(mode in HC_UP_LIMITS, 'expected q8_0 or q6')
+    values = np.asarray(values)
+    require(values.ndim and values.size and values.dtype in ('<u2', '<f4', '<f8'),
+            'expected nonempty BF16 or floating-point HC_up weights')
+    cols = values.shape[-1]
+    require(group_size == 64 and (cols == 32 or cols % group_size == 0),
+            'expected HC_up width 32 or a multiple of 64')
+    width = min(cols, group_size)
+    x = widen_bf16(values) if values.dtype == '<u2' else values
+    x = x.astype('<f8', copy=False).reshape(-1, width)
+    require(np.isfinite(x).all(), 'nonfinite HC_up weights')
+    limit = HC_UP_LIMITS[mode]
+    peak = np.abs(x).max(axis=1)
+    with np.errstate(over='ignore'):
+        scales = np.where(peak == 0, 1., np.maximum(2**-24, peak/limit)).astype('<f2')
+    require(np.isfinite(scales).all(), 'unrepresentable HC_up scale')
+    q = np.rint(x/scales.astype('<f8')[:, None]).clip(-limit, limit).astype(np.int8)
+    restored = (scales.astype('<f4')[:, None]*q.astype('<f4')).reshape(values.shape)
+    return encode(restored, BF16, False), restored
+
+
+def encode(raw, codec, mini, *, visual=False, refine=False, weights=None, hessians=None):
     if codec == I64:
         return raw.tobytes()
     if raw.dtype == np.dtype('<u2'):
         if codec == BF16:
             return raw.tobytes()  # do not narrow BF16 through binary16
-        x = (raw.astype('<u4') << 16).view('<f4')
+        x = widen_bf16(raw)
     else:
         x = raw
     if codec == FP32:
@@ -534,8 +733,8 @@ def encode(raw, codec, mini, *, visual=False, refine=False, weights=None):
         bits = x.view('<u4')
         return ((bits+0x7fff+((bits >> 16) & 1)) >> 16).astype('<u2').tobytes()
     if codec in (PLE_I8, PLE_Q4):
-        return ple_rows(x, codec)
-    return affine(x, codec, mini, pad_partial_group=visual, refine=refine, weights=weights)
+        return ple_rows(x, codec, refine=refine)
+    return affine(x, codec, mini, pad_partial_group=visual, refine=refine, weights=weights, hessians=hessians)
 
 
 def write_at(fd, off, data):
@@ -553,13 +752,16 @@ def write_tensor(plan, fds, name, raw):
     mini = plan.config == MINI
     if span.role == VISUAL:
         require(raw.shape == plan.shapes[name], 'wrong visual source shape: '+name)
-    refine = span.role in (CORE, ROUTED) and plan.refine
+    dynamic = span.role != VISUAL and plan.dynamic
+    refine = (span.role in (CORE, ROUTED) and plan.refine) or (dynamic and span.role == TABLE)
     weights = plan.act_scales.get(name) if span.role == ROUTED else None
+    factors = plan.act_hessians.get(name) if span.role == ROUTED else None
     if span.codec == I64:
         expected = hash_parameters(plan.config)[name[len(PLE):]]
         require(raw.tolist() == expected, 'wrong hash buffer '+name)
     for e in range(span.count):
         src = raw[e] if span.role == ROUTED else raw
+        diagonal = weights[e] if weights is not None and weights.ndim == 2 else weights
         pos = span.offset + e*span.stride
         start = pos
         # gate_up_proj is [E, 2I, H], contiguous gate then up for this e.
@@ -575,8 +777,19 @@ def write_tensor(plan, fds, name, raw):
                 if first+len(part) > plan.reachable:
                     part = part.copy()
                     part[max(0, plan.reachable-first):] = 0
-            data = encode(part, span.codec, mini, visual=span.role == VISUAL,
-                          refine=refine, weights=weights)
+            if dynamic and span.codec == Q4:
+                x = (part.astype('<u4') << 16).view('<f4') if part.dtype == np.uint16 else part
+                if mini and x.shape[-1] == 64:
+                    x = np.pad(x, ((0, 0), (0, 64)))
+                data = fit_affine.clip_ls(x, 4).tobytes()
+            else:
+                data = encode(part, span.codec, mini, visual=span.role == VISUAL, refine=refine,
+                              weights=diagonal, hessians=expert_factors(factors, e))
+            if (span.role == CORE and span.codec == BF16 and name.endswith(HC_UP)
+                    and plan.hc_up_sim != 'none'):
+                # Mini sources are FP32. Start from the same BF16 as a cloned pack.
+                bf16 = np.frombuffer(data, '<u2').reshape(part.shape)
+                data, _ = sim_quantize_hc_up_bf16(bf16, plan.hc_up_sim)
             write_at(fds[span.role], pos, data)
             pos += len(data)
         require(pos-start == span.length, 'wrong output length '+name)
@@ -926,8 +1139,9 @@ def synthetic(plan, fds):
         a = rng.integers(0, 256, (n, UNITS[codec][1]), dtype=np.uint8)
         # Center the synthetic weights. Repeated, biased rows collapse the
         # router and head to tied logits in an end-to-end benchmark.
-        scale = {Q2: 1/64, Q3: 1/128, Q4: 1/256}[codec]
-        bias = -scale*((1 << (codec-1))-1)/2
+        bits = {Q2: 2, Q3: 3, Q4: 4, Q6: 6, Q8: 8}[codec]
+        scale = 1/(16 << bits)
+        bias = -scale*((1 << bits)-1)/2
         a[:, :4] = np.frombuffer(struct.pack('<ee', scale, bias), 'u1')
         return a.tobytes()
 
@@ -983,7 +1197,13 @@ def exchange_generation(tmp, out):
         return
     names = {p.name for p in out.iterdir()}
     required = set(NAMES.values())
-    require(required <= names <= required | {'tokenizer.json', VISUAL_NAME}
+    optional = {'tokenizer.json', VISUAL_NAME}
+    if required <= names and not (out/NAMES[CORE]).is_symlink() and (out/NAMES[CORE]).is_file():
+        with (out/NAMES[CORE]).open('rb') as src:
+            previous = src.read(128)[112:128]
+        if len(previous) == 16:
+            optional.add(f'hot-{str(uuid.UUID(bytes=previous)).upper()}.tsv')
+    require(required <= names <= required | optional
             and all(p.is_file() and not p.is_symlink() for p in out.iterdir()),
             'refusing to replace unrelated files in '+str(out))
     # Atomically exchange complete generations, including readers holding old FDs.
@@ -1124,10 +1344,14 @@ def shard_output_digest(plan, fds, src):
     return sha.hexdigest()
 
 
-def verify_published(plan, out, generation, digests):
+def verify_published(plan, out, generation, digests, *, tokenizer_sha=None):
+    verify_text_files(plan.files, out, generation, digests, tokenizer_sha)
+
+
+def verify_text_files(files, out, generation, digests, tokenizer_sha):
     require(out.is_dir() and not out.is_symlink() and set(digests) == set(NAMES.values()),
             'missing published output or final checksums')
-    for role, file in plan.files.items():
+    for role, file in files.items():
         path = out/NAMES[role]
         require(path.is_file() and not path.is_symlink() and path.stat().st_size == file.size,
                 'missing or incomplete published output '+str(path))
@@ -1136,6 +1360,10 @@ def verify_published(plan, out, generation, digests):
         require(prefix[112:128] == generation.bytes and
                 prefix[216:248].hex() == digests[path.name] == digest(path, zero_field=True).hex(),
                 'published output checksum mismatch for '+path.name)
+    if tokenizer_sha is not None:
+        tokenizer = out/'tokenizer.json'
+        require(tokenizer.is_file() and not tokenizer.is_symlink() and
+                digest(tokenizer).hex() == tokenizer_sha, 'published tokenizer mismatch')
 
 
 def partial_directory(out):
@@ -1151,8 +1379,12 @@ def export_resumable(plan, out, sources, generation, *, preflight, write_shards,
     # Include every layout byte and source digest. A retry may change the
     # transport, but must never mix checkpoint revisions or encoding plans.
     layout = hashlib.sha256()
+    if plan.hc_up_sim != 'none':
+        layout.update(b'hc-up-sim-v1:' + plan.hc_up_sim.encode())
     if plan.refine:
         layout.update(b'ls-q34-3-q2-2')
+        if plan.hessian_digest is not None:
+            layout.update(plan.hessian_digest)
         for key, weights in sorted(plan.act_scales.items()):
             layout.update(key.encode()+weights.tobytes())
     for file in plan.files.values():
@@ -1251,7 +1483,255 @@ def convert_local(plan, fds, sources, local_dir, completed=(), commit=None):
             commit(name)
 
 
-def export_local(plan, out, local_dir, generation=None):
+def check_clone_inputs(base):
+    require(base.is_dir(), 'missing clone base')
+    for name in (*NAMES.values(), 'tokenizer.json'):
+        path = base/name
+        require(path.is_file() and not path.is_symlink(), 'missing or unsafe clone input '+str(path))
+
+
+def clone_profile(base, c):
+    """Infer unchanged core and table codecs from the base, including mixed v2 cores."""
+    check_clone_inputs(base)
+    size = (base/NAMES[CORE]).stat().st_size
+    with (base/NAMES[TABLE]).open('rb') as f:
+        table = PREFIX.unpack(f.read(PREFIX.size))[12]
+    require(table in (PLE_Q4, PLE_I8), 'invalid clone base PLE codec')
+    for core in (*MIXED_CORES, Q2, Q3, Q4):
+        if Plan(c, core, Q2, table).files[CORE].size == size:
+            return core, table
+    raise ValueError('unrecognized clone base core layout')
+
+
+def apfs_clone(src, dst):
+    # cp -c falls back to a physical copy if clonefile fails. Check the APFS
+    # clone IDs immediately, before any CoW changes to the destination.
+    require(sys.platform == 'darwin' and src.stat().st_dev == dst.parent.stat().st_dev,
+            'APFS cloning requires the same macOS volume')
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def clone_id(path):
+        # struct attrlist, ATTR_CMNEXT_CLONEID, FSOPT_ATTR_CMN_EXTENDED
+        attrs = struct.pack('<HH5I', 5, 0, 0, 0, 0, 0, 0x100)
+        result = ctypes.create_string_buffer(12)
+        if libc.getattrlist(os.fsencode(path), attrs, result, len(result), 0x20):
+            raise OSError(ctypes.get_errno(), 'cannot check APFS clone ID', str(path))
+        length, number = struct.unpack('<IQ', result.raw)
+        require(length == 12 and number, 'APFS clone ID unavailable for '+str(path))
+        return number
+
+    clone_id(src)
+    subprocess.run(['/bin/cp', '-c', src, dst], check=True)
+    require(dst.is_file() and not dst.is_symlink() and not src.samefile(dst)
+            and clone_id(src) == clone_id(dst), 'APFS clone failed for '+str(src))
+
+
+@dataclass(frozen=True)
+class TextHeader:
+    config: Config
+    generation: uuid.UUID
+    config_sha: bytes
+    index_sha: bytes
+    file_sha: bytes
+    file: File
+
+    @property
+    def identity(self):
+        return self.config, self.generation, self.config_sha, self.index_sha
+
+
+def read_text_header(path, role):
+    """Check the v1 prefix and directory geometry without scanning payloads."""
+    with path.open('rb') as src:
+        prefix = src.read(PREFIX.size)
+        require(len(prefix) == PREFIX.size, 'truncated Q4MOE header '+str(path))
+        fields = PREFIX.unpack(prefix)
+        c = {MINI.hidden: MINI, REAL.hidden: REAL}.get(fields[15])
+        require(c is not None, 'unknown Q4MOE dimensions')
+        generation = uuid.UUID(bytes=fields[23])
+        config_sha, index_sha, file_sha = fields[26:29]
+        require(generation.int and any(file_sha) and
+                (c == MINI or (config_sha, index_sha) == (CONFIG_SHA, INDEX_SHA)),
+                'invalid generation, checksum or checkpoint '+str(path))
+        count, entry_size, codec, stride, records = fields[10:15]
+        expected = {CORE: (131 if c == MINI else 923, ENTRY.size),
+                    ROUTED: ((c.layers+1)*c.experts, RANK.size), TABLE: (0, 0)}
+        require((count, entry_size) == expected[role], 'invalid directory geometry '+str(path))
+        directory = src.read(count*entry_size)
+        file = File(role, directory, entry_size, codec, stride, records, fields[8])
+        # Rebuilding the prefix also checks the pinned revision, role and dimensions.
+        actual = prefix[:216]+bytes(32)+prefix[248:]+directory+src.read(file.start-PREFIX.size-len(directory))
+        require(file.size == os.fstat(src.fileno()).st_size and
+                actual == file.header(c, generation, config_sha, index_sha),
+                'incompatible Q4MOE header '+str(path))
+    return TextHeader(c, generation, config_sha, index_sha, file_sha, file)
+
+
+def core_directory(header):
+    """Validate all names, shapes, offsets and row strides before using any span."""
+    shapes = schema(header.config)
+    names = {k for k in shapes if '.mlp.experts.' not in k and '.ngram_embedding.' not in k}
+    codecs = {row[0].rstrip(b'\0').decode('ascii'): row[8]
+              for row in ENTRY.iter_unpack(header.file.directory)}
+    require(codecs.keys() == names and all(v in UNITS for v in codecs.values()),
+            'invalid core directory')
+    file, spans = indexed_file(CORE, shapes, codecs, header.config == MINI)
+    require(file == header.file, 'invalid core tensor layout')
+    return spans
+
+
+def copy_hot_table(base, tmp, old, generation):
+    hot = base/f'hot-{str(old).upper()}.tsv'
+    if hot.exists() or hot.is_symlink():
+        require(hot.is_file() and not hot.is_symlink(), 'invalid hot table')
+        shutil.copyfile(hot, tmp/f'hot-{str(generation).upper()}.tsv')
+
+
+def patch_hc_up(fd, spans, c, mode):
+    """Measure the actual stored BF16 round trip, including its final rounding."""
+    count = elements = 0
+    max_err = squared_err = power = 0.
+    for name, span in spans.items():
+        if not name.endswith(HC_UP) or span.codec != BF16:
+            continue
+        data = os.pread(fd, span.length, span.offset)
+        require(len(data) == span.length, 'truncated HC_up '+name)
+        values = np.frombuffer(data, '<u2').reshape(c.wide, c.rank)
+        encoded, _ = sim_quantize_hc_up_bf16(values, mode)
+        write_at(fd, span.offset, encoded)
+        x = widen_bf16(values).astype('<f8')
+        diff = x-widen_bf16(np.frombuffer(encoded, '<u2').reshape(values.shape))
+        count += 1
+        elements += x.size
+        max_err = max(max_err, float(np.abs(diff).max()))
+        squared_err += float(np.square(diff).sum())
+        power += float(np.square(x).sum())
+    require(count, 'no BF16 HC_up tensors in clone base')
+    snr = 10*math.log10(power/squared_err) if squared_err else math.inf
+    return count, max_err, math.sqrt(squared_err/elements), snr
+
+
+def export_core_clone(base, out, *, hc_up_sim='none', generation=None):
+    """Repack a text generation by CoW, without the original HF checkpoint."""
+    require(hc_up_sim == 'none' or hc_up_sim in HC_UP_LIMITS, 'invalid HC_up simulation')
+    check_clone_inputs(base)
+    require(not out.is_symlink(), 'refusing output symlink')
+    base, out = base.resolve(), out.resolve()
+    require(not contains_directory(base, out) and not contains_directory(out, base),
+            'output must not overlap clone base')
+    headers = {role: read_text_header(base/name, role) for role, name in NAMES.items()}
+    core = headers[CORE]
+    require(all(h.identity == core.identity for h in headers.values()), 'mixed clone base generations')
+    spans = core_directory(core)
+    files = {role: h.file for role, h in headers.items()}
+    old = core.generation
+    generation = generation or uuid.uuid4()
+    require(generation.int and generation != old, 'clone requires a fresh nonzero UUID')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    needed = files[CORE].size + (512 << 20)
+    if shutil.disk_usage(out.parent).free < needed:
+        raise OSError(errno.ENOSPC, f'need {needed:,} B for core output and safety margin', str(out))
+    tokenizer_sha = digest(base/'tokenizer.json').hex() if core.config == MINI else TOKENIZER_SHA
+    digests = {NAMES[role]: h.file_sha.hex() for role, h in headers.items()}
+    stats = (0, 0., 0., math.inf)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix='.'+out.name+'-') as staging:
+        tmp = Path(staging)
+        for name in (*NAMES.values(), 'tokenizer.json'):
+            apfs_clone(base/name, tmp/name)
+        # Check the actual clones before resealing, so a damaged payload cannot
+        # acquire a fresh, apparently valid checksum.
+        verify_text_files(files, tmp, old, digests, tokenizer_sha)
+        for role, name in NAMES.items():
+            path = tmp/name
+            path.chmod(0o600)
+            with path.open('r+b', buffering=0) as f:
+                fd = f.fileno()
+                if role == CORE and hc_up_sim != 'none':
+                    stats = patch_hc_up(fd, spans, core.config, hc_up_sim)
+                write_at(fd, 112, generation.bytes)
+                sha = digest(path, zero_field=True)
+                write_at(fd, 216, sha)
+                os.fsync(fd)
+                digests[name] = sha.hex()
+            require(read_text_header(path, role).identity ==
+                    (core.config, generation, core.config_sha, core.index_sha),
+                    'unexpected cloned header '+name)
+        copy_hot_table(base, tmp, old, generation)
+        verify_text_files(files, tmp, generation, digests, tokenizer_sha)
+        publish(tmp, out)
+    count, maximum, rmse, snr = stats
+    print(f'PASS core-only HC_up={hc_up_sim} modified={count} max_abs_err={maximum:.9g} '
+          f'RMSE={rmse:.9g} SNR={snr:.6g} dB generation {generation} in {out}', flush=True)
+
+
+def export_routed(plan, out, base, source, config_sha, index_sha, writer, generation=None):
+    """Clone immutable payloads and atomically install a new three-file generation."""
+    require(not out.is_symlink(), 'refusing output symlink')
+    out = out.resolve()
+    for directory in (base.resolve(), source.resolve()):
+        require(not contains_directory(directory, out) and not contains_directory(out, directory),
+                'output must not overlap clone base or source '+str(directory))
+    require(plan.files[ROUTED].codec == Q2 and set(plan.files) == set(NAMES), 'expected Q2_5 text pack')
+    old = match_core(base, None, config_sha, index_sha)
+    generation = generation or uuid.uuid4()
+    require(generation.int and generation != old, 'clone requires a fresh nonzero UUID')
+    tokenizer = base/'tokenizer.json'
+    tokenizer_sha = TOKENIZER_SHA
+    if plan.config == MINI:
+        require(isinstance(json.loads(tokenizer.read_bytes()), dict), 'invalid Mini tokenizer')
+        tokenizer_sha = digest(tokenizer).hex()
+    digests = {}
+    for role, file in plan.files.items():
+        path = base/NAMES[role]
+        with path.open('rb') as f:
+            header = f.read(file.start)
+        require(header[:216]+bytes(32)+header[248:] == file.header(plan.config, old, config_sha, index_sha),
+                'incompatible clone base '+str(path))
+        digests[path.name] = header[216:248].hex()
+    verify_published(plan, base, old, digests, tokenizer_sha=tokenizer_sha)
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    routed = plan.files[ROUTED]
+    needed = routed.size + (512 << 20)
+    if shutil.disk_usage(out.parent).free < needed:
+        raise OSError(errno.ENOSPC, f'need {needed:,} B for routed output and safety margin', str(out))
+    tmp = Path(tempfile.mkdtemp(dir=out.parent, prefix='.'+out.name+'-'))
+    token = Q2_BUILD_DIR.set(tmp)
+    try:
+        for name in (NAMES[CORE], NAMES[TABLE], 'tokenizer.json'):
+            apfs_clone(base/name, tmp/name)
+        for role in (CORE, TABLE):
+            path = tmp/NAMES[role]
+            # Only the generation and the self-excluding fileSha on page 0 change.
+            path.chmod(0o600)
+            with path.open('r+b', buffering=0) as f:
+                write_at(f.fileno(), 112, generation.bytes)
+                sha = digest(path, zero_field=True)
+                write_at(f.fileno(), 216, sha)
+                os.fsync(f.fileno())
+            digests[path.name] = sha.hex()
+        copy_hot_table(base, tmp, old, generation)
+        path = tmp/NAMES[ROUTED]
+        with path.open('x+b', buffering=0) as f:
+            f.truncate(routed.size)
+            write_at(f.fileno(), 0, routed.header(plan.config, generation, config_sha, index_sha))
+            writer({ROUTED: f.fileno()})
+            digests[path.name] = seal_file(f.fileno(), path, routed.size)
+        verify_published(plan, tmp, generation, digests, tokenizer_sha=tokenizer_sha)
+        publish(tmp, out)
+        print(f'PASS routed-only generation {generation} in {out}', flush=True)
+    finally:
+        Q2_BUILD_DIR.reset(token)
+        if tmp.exists():
+            shutil.rmtree(tmp)
+
+
+def export_local(plan, out, local_dir, generation=None, *, clone_base=None):
+    if clone_base is not None:
+        sources = checkpoint(plan, local_dir, routed_only=True)
+        export_routed(plan, out, clone_base, local_dir, CONFIG_SHA, INDEX_SHA,
+                      lambda fds: convert_local(plan, fds, sources, local_dir), generation)
+        return
     sources = checkpoint(plan, local_dir)
     tokenizer = local_dir/'tokenizer-compat/tokenizer.json'
     if not tokenizer.exists():
@@ -1292,12 +1772,14 @@ def main():
     modes.add_argument('--from-hf', choices=[HF])
     modes.add_argument('--from-local', type=Path, metavar='DIR',
                        help='convert a complete local BF16 checkpoint directory read-only')
+    modes.add_argument('--core-only', action='store_true',
+                       help='clone a text pack and patch only BF16 HC up matrices (requires APFS)')
     modes.add_argument('--dry-run-plan', action='store_true')
     modes.add_argument('--probe-only', action='store_true', help='two bounded 2 MB ranges, no conversion')
     modes.add_argument('--tokenizer-only', action='store_true')
     parser.add_argument('--mirror-first', action='store_true', help='probe direct ModelScope and proxied HF')
     parser.add_argument('--streaming-shards', action='store_true')
-    parser.add_argument('--jobs', type=int, default=DEFAULT_JOBS,
+    parser.add_argument('--jobs', type=int,
                         help='parallel HTTP Range connections per shard (default 8)')
     parser.add_argument('--proxy', help='override HTTPS_PROXY/HTTP_PROXY, use an empty string for direct access')
     parser.add_argument('--uuid', type=uuid.UUID, help='fixed nonzero generation UUID for reproducible fixtures')
@@ -1313,25 +1795,62 @@ def main():
                         help='routed codec (Mini also uses it for core), default FP32 Mini / Q2_5 full')
     parser.add_argument('--core-codec', type=str.lower, choices=CORE_MODES,
                         help='projection codec, default Q3_5 for full models. q4_down_bf16_up keeps '
-                             'the HC up matrices in BF16 and uses mixed_q4 elsewhere')
-    parser.add_argument('--ple-codec', type=str.lower, choices=['i8', 'q4', 'ple_i8', 'ple_q4'], default='i8')
+                             'the HC up matrices in BF16 and uses mixed_q4 elsewhere. '
+                             'q8_sens_q6_bulk defaults to Q4_25 routed and refined PLE_Q4. '
+                             'Use pack_gptaq.py for sequential calibration.')
+    parser.add_argument('--ple-codec', type=str.lower, choices=['i8', 'q4', 'ple_i8', 'ple_q4'])
+    parser.add_argument('--hc-up-sim', choices=['none', *HC_UP_LIMITS], default='none',
+                        help='simulate symmetric HC up quantization while retaining BF16 storage')
     parser.add_argument('--quant-mode', choices=['minmax', 'ls'],
                         help='default ls for mixed core profiles, legacy minmax and Q2 clip search otherwise')
     parser.add_argument('--act-scales', type=Path, metavar='NPZ',
-                        help='LS Q2 column weights keyed by full expert stack name. Omitted stacks use unit weights.')
+                        help='LS Q2 column weights (cols,) or (E, cols) keyed by full expert stack name.')
+    parser.add_argument('--act-hessians', type=Path, metavar='PATH',
+                        help='NPZ with STACK.H and STACK.perm/STACK.U or STACK.damp, or manifest directory')
+    parser.add_argument('--routed-only', action='store_true', help='rebuild only routed Q2_5, using APFS clones')
+    parser.add_argument('--clone-base', type=Path, metavar='DIR', help='base text pack for --routed-only or --core-only')
     args = parser.parse_args()
-    if args.jobs < 1:
-        parser.error('--jobs must be positive')
     if args.uuid is not None and not args.uuid.int:
         parser.error('--uuid must be nonzero')
+    if args.core_only:
+        if not args.clone_base or not args.out:
+            parser.error('--core-only requires --clone-base DIR and --out DIR')
+        if (args.routed_only or args.visual_only or args.match_core or args.visual_codec or
+                args.streaming_shards or args.mirror_first or args.proxy is not None or
+                args.jobs is not None or args.expert_layers is not None or args.codec or
+                args.core_codec or args.ple_codec or args.quant_mode or args.act_scales or args.act_hessians):
+            parser.error('--core-only accepts only --clone-base, --out, --hc-up-sim and --uuid')
+        export_core_clone(args.clone_base, args.out, hc_up_sim=args.hc_up_sim, generation=args.uuid)
+        return
+    if args.hc_up_sim != 'none' and (args.routed_only or args.visual_only or args.synthetic_full_35b or
+                                     args.tokenizer_only or args.probe_only):
+        parser.error('--hc-up-sim requires a text conversion, --core-only or --dry-run-plan')
+    if args.jobs is None:
+        args.jobs = DEFAULT_JOBS
+    if args.jobs < 1:
+        parser.error('--jobs must be positive')
     if args.visual_only and not (args.from_local or args.from_hf or args.from_parity_vectors or args.dry_run_plan):
         parser.error('--visual-only requires --from-local, --from-hf, --from-parity-vectors or --dry-run-plan')
     if args.match_core and not args.visual_only:
         parser.error('--match-core requires --visual-only')
     if args.visual_codec and not (args.visual_only or args.from_parity_vectors):
         parser.error('--visual-codec requires --visual-only or --from-parity-vectors')
-    if args.act_scales and (args.visual_only or args.synthetic_full_35b or args.tokenizer_only or args.probe_only):
-        parser.error('--act-scales requires a text checkpoint, parity vectors or a dry run')
+    if args.routed_only != bool(args.clone_base) or (args.routed_only and
+            (args.visual_only or not (args.from_local or args.from_parity_vectors))):
+        parser.error('--routed-only and --clone-base require each other and a local text or Mini source')
+    if args.routed_only:
+        if args.codec and args.codec != 'q2_5':
+            parser.error('--routed-only requires q2_5')
+        args.codec = 'q2_5'
+        args.quant_mode = args.quant_mode or 'ls'
+    calibrated = args.act_scales or args.act_hessians
+    if args.core_codec == Q8_SENS_Q6_BULK:
+        args.ple_codec = args.ple_codec or 'q4'
+        if not calibrated:
+            args.codec = args.codec or 'q4_25'
+    args.ple_codec = args.ple_codec or 'i8'
+    if calibrated and (args.visual_only or args.synthetic_full_35b or args.tokenizer_only or args.probe_only):
+        parser.error('--act-scales/--act-hessians require a text checkpoint, parity vectors or a dry run')
     if args.from_local is not None and (args.streaming_shards or args.mirror_first or
                                         args.proxy is not None or args.expert_layers is not None):
         parser.error('--from-local is incompatible with --streaming-shards, --mirror-first, '
@@ -1347,9 +1866,9 @@ def main():
     if args.tokenizer_only:
         fetch_tokenizer(args.out, MirrorOrder('ModelScope', PROXY if args.proxy is None else args.proxy))
         return
-    ple = PLE_I8 if args.ple_codec in ('i8', 'ple_i8') else PLE_Q4
+    ple = PLE_I8 if args.ple_codec in (None, 'i8', 'ple_i8') else PLE_Q4
     if args.from_parity_vectors:
-        if args.core_codec and args.core_codec != MIXED_Q4:
+        if args.core_codec and args.core_codec not in (MIXED_Q4, Q8_SENS_Q6_BULK):
             parser.error('Mini uses --codec for uniform core and routed weights')
         arrays, config_sha, index_sha = mini_source(args.from_parity_vectors)
         visual = VisualPlan(MINI, args.visual_codec)
@@ -1364,11 +1883,23 @@ def main():
             export_visual(visual, args.out, config_sha, index_sha, write_visual, args.uuid,
                           source=args.from_parity_vectors)
             return
-        codec = CODECS[args.codec or ('q2_5' if args.core_codec else 'fp32')]
+        codec = CODECS[args.codec or ('q2_5' if args.core_codec or calibrated else 'fp32')]
         if args.core_codec and codec not in AFFINE:
-            parser.error('mixed_q4 requires affine routed weights')
-        plan = Plan(MINI, args.core_codec or codec, codec, ple if codec in AFFINE else codec,
-                    quant_mode=args.quant_mode, act_scales=args.act_scales)
+            parser.error('mixed core requires affine routed weights')
+        core = args.core_codec or codec
+        if args.clone_base:
+            core, ple = clone_profile(args.clone_base, MINI)
+        plan = Plan(MINI, core, codec, ple if codec in AFFINE else codec,
+                    quant_mode=args.quant_mode, act_scales=args.act_scales, act_hessians=args.act_hessians,
+                    hc_up_sim=args.hc_up_sim)
+        if args.routed_only:
+            def write_routed(fds):
+                for key, a in arrays.items():
+                    if plan.spans[key].role == ROUTED:
+                        write_tensor(plan, fds, key, a)
+            export_routed(plan, args.out, args.clone_base, args.from_parity_vectors,
+                          config_sha, index_sha, write_routed, args.uuid)
+            return
         # Stage all four packs in one atomic generation exchange.
         plan.files.update(visual.files)
 
@@ -1405,8 +1936,11 @@ def main():
     if codec not in AFFINE:
         parser.error('v1 full experts require an affine codec')
     core = args.core_codec if args.core_codec in MIXED_CORES else CODECS[args.core_codec or 'q3_5']
+    if args.clone_base:
+        core, ple = clone_profile(args.clone_base, REAL)
     plan = Plan(REAL, core, codec, ple, args.expert_layers,
-                quant_mode=args.quant_mode, act_scales=args.act_scales)
+                quant_mode=args.quant_mode, act_scales=args.act_scales, act_hessians=args.act_hessians,
+                hc_up_sim=args.hc_up_sim)
     for role, file in plan.files.items():
         print(f'{NAMES[role]}  {file.records:,} records, header {file.start:,}, '
               f'stride {file.stride:,}, total {file.size:,} B', flush=True)
@@ -1414,7 +1948,7 @@ def main():
         export(plan, args.out, 'synthetic', CONFIG_SHA, INDEX_SHA, lambda f: synthetic(plan, f), args.uuid)
         return
     if args.from_local is not None:
-        export_local(plan, args.out, args.from_local, args.uuid)
+        export_local(plan, args.out, args.from_local, args.uuid, clone_base=args.clone_base)
         return
     sources = checkpoint(plan)
     if args.probe_only or args.mirror_first:

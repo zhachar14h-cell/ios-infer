@@ -5,10 +5,11 @@
 #include <random>
 
 namespace q4ios {
-inline constexpr uint32_t maxShortlistIds=18432;
+inline constexpr uint32_t maxShortlistIds=24576;
 struct Sampling {
     bool greedy = true;
     double temperature = 1, topP = .95, presencePenalty = 0;
+    double minP = 0, repetitionPenalty = 1;
     uint32_t topK = 20;
     uint64_t seed = 42;
     // Shared target CDF draws for pathwise comparisons. Default sampling
@@ -19,14 +20,21 @@ struct Sampling {
     bool breakThinkingLoops = false;
     // Greedy only. A matched suffix takes precedence over the MTP draft.
     uint32_t ngramDraftDepth = 0;
-    // Greedy target verification only. Zero disables the cold record cap.
+    // Caps cold records during target verification unless matchSeed is set. Zero disables the cap.
     uint32_t maxSpecColdRecords = 416;
+    bool hasPenalty() const { return presencePenalty != 0 || repetitionPenalty != 1; }
+    bool usesGpuTopK() const { return !greedy && topK>0 && topK<=64; }
 };
 
 struct Probability { uint32_t id; double mass; };
 using Distribution = std::vector<Probability>; // normalized, ascending token ID
 Distribution distribution(std::span<const float> logits, const Sampling&,
                           std::span<const uint32_t> generated);
+#ifdef Q4IOS_TESTING
+namespace test { bool repeatingSuffix(std::span<const uint32_t> tokens); }
+Distribution distributionFromTopUnseen(std::span<const TopKPair> unseen, std::span<const float> logits,
+                                       const Sampling&, std::span<const uint32_t> generated);
+#endif
 uint32_t draw(const Distribution&, double uniform);
 struct Decision { bool accept; uint32_t token; };
 Decision rejectSample(const Distribution& p, const Distribution& q, uint32_t proposed,
@@ -39,8 +47,8 @@ struct DecodeResult {
     uint64_t truncatedRounds=0, truncatedRows=0, specColdRecords=0, specColdSaved=0;
 };
 
-// The prompt supplies its last feature and either the final logits or a
-// reduced greedy ID. Each call consumes a fresh sequence.
+// The prompt supplies its last feature and the final logits, a reduced
+// greedy ID, or the top-k pairs. Each call consumes a fresh sequence.
 class MtpSpeculative {
 public:
     // Called only with a verified prefix and no GPU tickets outstanding.

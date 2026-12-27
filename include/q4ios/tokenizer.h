@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -17,6 +18,10 @@ struct ChatTurn {
     std::string user, assistant, reasoning;
     std::vector<ImageGrid> images{};
 };
+struct ChatMessage {
+    std::string role, content, reasoning;
+    std::vector<ImageGrid> images{};
+};
 
 // Qwen4 byte-level BPE. The padded projection width is larger than the
 // number of assigned IDs. A single instance can serve concurrent encoders.
@@ -25,6 +30,9 @@ public:
     static constexpr uint32_t vocabSize=248320, bos=248044, eos=248044,
                               imStart=248045, imEnd=248046;
     static constexpr uint32_t thinkStart=248068, thinkEnd=248069;
+    // Shared by the embedding prewarm and the greedy MTP shortlist.
+    static constexpr uint32_t cjkStart=95726;
+    static constexpr std::array chatControls{eos,imStart,imEnd,thinkStart,thinkEnd};
     static constexpr uint32_t visionStart=248053, visionEnd=248054, imagePad=248056, videoPad=248057;
     static void validateEffort(std::string_view effort);
     explicit Tokenizer(const std::filesystem::path& json);
@@ -33,6 +41,10 @@ public:
     // Keep a separate pending buffer per stream. Return only complete scalars,
     // discarding malformed bytes and leaving at most three bytes for next time.
     std::string decodePiece(uint32_t id, std::string& pending) const;
+    std::vector<uint32_t> chatMessages(std::span<const ChatMessage> messages,
+                                       std::string_view effort="high",
+                                       bool preserveThinking=true,
+                                       bool addGenerationPrompt=true) const;
     // Historical reasoning and answers are data, including any literal tags.
     std::vector<uint32_t> chatTurns(std::span<const ChatTurn> history,
                                     std::string_view prompt,

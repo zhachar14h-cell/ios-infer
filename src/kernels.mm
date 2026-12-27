@@ -5,10 +5,13 @@
 #ifdef Q4IOS_TESTING
 #include "io_faults.h"
 #endif
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <mutex>
 #include <optional>
+#include <utility>
 #if __has_feature(thread_sanitizer)
 #include <sanitizer/tsan_interface.h>
 #endif
@@ -35,7 +38,34 @@ uint32_t rows(const View& x, uint32_t width, size_t elementBytes=4) {
     return uint32_t(x.bytes/stride);
 }
 void batchSize(uint32_t b) { check(b && b<=16, "batch outside 1..16"); }
+void prefillBatchSize(uint32_t b) { check(b && b<=maxPrefillChunk, "prefill batch outside 1..256"); }
+bool useChunkwiseGdn(uint32_t /*d*/, uint32_t b) { return b>=32; }
+bool alignedAttention(const View& q, const View& gates, const AttentionState& state,
+                      const View& attended, const View& gated, const Dimensions& d) {
+    return d.head()==256 && q.offset%16==0 && gates.offset%16==0 &&
+           attended.offset%16==0 && gated.offset%16==0 &&
+           state.keys.offset%(state.narrow ? 8 : 16)==0 &&
+           state.values.offset%(state.narrow ? 8 : 16)==0;
+}
+bool canUseFlashCausalAttention(const View& q, const View& gates, const AttentionState& state,
+                                const View& attended, const View& gated, const Dimensions& d,
+                                uint32_t b, uint32_t causalPast) {
+    // Small batches with long prefixes need the extra parallelism of split-K.
+    return b>=4 && causalPast!=UINT32_MAX && uint64_t(causalPast)+b<=d.budget &&
+           (b>=32 || causalPast<=512) && alignedAttention(q,gates,state,attended,gated,d);
+}
+void validateRoute(MoeRouteConfig route) {
+    check(route.topK>=1 && route.topK<=8 && std::isfinite(route.adaptiveMass) &&
+          route.adaptiveMass>=0.f && route.adaptiveMass<=1.f &&
+          route.adaptiveMinK>=1 && route.adaptiveMinK<=8 &&
+          (route.adaptiveMass==0.f || route.adaptiveMinK<=route.topK),"invalid MoE routing parameters");
+}
 uint32_t codec(const Matrix& w) { return static_cast<uint32_t>(w.codec); }
+bool denseWeight(const Matrix& w) {
+    return w.codec==Codec::BF16 || w.codec==Codec::FP32 ||
+           (w.codec==Codec::Q4_25 && (w.cols==64 || w.cols%128==0)) ||
+           ((w.codec==Codec::Q6_5 || w.codec==Codec::Q8_5) && w.cols%64==0);
+}
 View allocate(const MetalContext& m, size_t bytes) {
     auto b=m.resident(up(bytes,page));
     std::memset(b.contents(),0,bytes);
@@ -52,6 +82,28 @@ struct MatGrid {
         per((rows>=2048 || gateUp) && batch<=3 ? 4 : 2), simds(rows<=512 ? 2 : 4) {
         uint32_t nr=simds*(gateUp ? per/2 : per);
         groupsX=(rows+nr-1)/nr;
+    }
+};
+struct GroupedGrid {
+    uint32_t gemmGate, gemmDown, smallGate, smallDown, gSimds, dSimds;
+    GroupedGrid(const Dimensions& d, Codec c, uint32_t batch, uint32_t tileM) {
+        prefillBatchSize(batch);
+        const auto h=d.h, i=d.intermediate;
+        check((d.experts==32 || d.experts==256) && h && h<=8192 && !(h%4) &&
+              i && i<=8192 && !(i%4),"grouped expert dimensions");
+        check(tileM==16 || tileM==32,"grouped expert tile height");
+        (void)rowBytes(c,h);
+        (void)rowBytes(c,i);
+        gSimds=i<=512 ? 2 : 4;
+        dSimds=h<=512 ? 2 : 4;
+        gemmGate=1+(i-1)/32;
+        gemmDown=1+(h-1)/64;
+        smallGate=1+(i-1)/(2*gSimds);
+        smallDown=1+(h-1)/(4*dSimds);
+    }
+    // At most one partial tile per expert plus all the full tiles.
+    static uint32_t capacity(uint32_t experts, uint32_t batch, uint32_t step) {
+        return std::min(batch*8,experts+batch*8/step);
     }
 };
 using ArgExpert = HotExpertSlot;
@@ -94,18 +146,24 @@ View View::sub(size_t start, size_t length) const {
     check(start<=bytes && length<=bytes-start, "subview range");
     return {buffer,offset+start,length};
 }
-Arena::Arena(const MetalContext& m, size_t bytes) : buffer_(m.resident(up(bytes,page))) {}
+Arena::Arena(const MetalContext& m, size_t bytes, bool prefault)
+    : buffer_(prefault ? m.staging(up(bytes,page)) : m.resident(up(bytes,page))) {}
 View Arena::allocate(size_t bytes) {
     size_t start=up(cursor_,256);
     check(bytes && start<=buffer_.size() && bytes<=buffer_.size()-start, "scratch arena exhausted");
     cursor_=start+bytes;
+    peak_=std::max(peak_,cursor_);
     return {buffer_,start,bytes};
 }
 View Arena::floats(size_t count) {
     check(count<=SIZE_MAX/4,"arena size overflow");
     return allocate(count*4);
 }
-void Arena::rewind(size_t mark) { check(mark<=cursor_,"invalid rewind"); cursor_=mark; }
+void Arena::rewind(size_t mark) {
+    check(mark<=cursor_,"invalid rewind");
+    cursor_=mark;
+    if (!mark) peak_=0;
+}
 Dimensions Dimensions::from(const Header& h) {
     check(h.hidden==256 || h.hidden==2048,"unsupported Qwen4 dimensions");
     bool mini=h.hidden==256;
@@ -140,6 +198,8 @@ struct Kernels::Impl {
     Pipeline argmax_part=load("argmax_part");
     Pipeline argmax_shortlist=load("argmax_shortlist");
     Pipeline argmax_shortlist_part=load("argmax_shortlist_part");
+    Pipeline topk_part=load("topk_part");
+    Pipeline topk_finish=load("topk_finish");
     Pipeline cache_values=load("cache_values");
     Pipeline causal_conv4=load("causal_conv4");
     Pipeline checkpoint_copy=load("checkpoint_copy");
@@ -148,11 +208,15 @@ struct Kernels::Impl {
     Pipeline gated_deltanet_prefill=load("gated_deltanet_prefill");
     Pipeline gated_deltanet_step=load("gated_deltanet_step");
     Pipeline gdn_prepare=load("gdn_prepare");
+    Pipeline gdn_wy_prep_c32=load("gdn_wy_prep_c32");
+    Pipeline gdn_wy_recur_c32=load("gdn_wy_recur_c32");
+    Pipeline gdn_wy_recur_c32_d16=load("gdn_wy_recur_c32_d16");
     Pipeline index_append=load("index_append");
     Pipeline index_score=load("index_score");
     Pipeline index_tail=load("index_tail");
     Pipeline index_topk=load("index_topk");
-    Pipeline mat_rows[10];
+    static constexpr size_t codecCount = uint32_t(Codec::Q8_5) + 1;
+    Pipeline mat_rows[codecCount];
     const Pipeline& matRows(uint32_t code) {
         auto& slot=mat_rows[code];
         if (!slot.state) slot=load(("mat_rows_"+std::to_string(code)).c_str());
@@ -173,7 +237,9 @@ struct Kernels::Impl {
     Pipeline ple_gate=load("ple_gate");
     Pipeline ple_hash=load("ple_hash");
     Pipeline ple_layer1_inject=load("ple_layer1_inject");
-    Pipeline qsa_indexer_and_attn=load("qsa_indexer_and_attn");
+    Pipeline qsa_gqa8_split=load("qsa_gqa8_split");
+    Pipeline qsa_gqa8_combine=load("qsa_gqa8_combine");
+    Pipeline qsa_flash_causal_prefill=load("qsa_flash_causal_prefill");
     Pipeline qsa_norm_rope=load("qsa_norm_rope");
     Pipeline rmsnorm=load("rmsnorm");
     Pipeline rmsnorm_mw=load("rmsnorm_mw");
@@ -183,11 +249,12 @@ struct Kernels::Impl {
         Pipeline scalar, sg, mpp;
         bool mppTried=false;
     };
-    DensePipelines dense[10]; // indexed by validated Codec, like matrices below
+    DensePipelines dense[codecCount]; // indexed by validated Codec, like matrices below
     const Pipeline& densePipeline(Codec c, DenseGemmBackend& backend) {
         using enum DenseGemmBackend;
         auto& slots=dense[uint32_t(c)];
-        const char* suffix=c==Codec::BF16 ? "bf16" : c==Codec::FP32 ? "fp32" : "q4_25";
+        const char* suffix=c==Codec::BF16 ? "bf16" : c==Codec::FP32 ? "fp32" :
+                           c==Codec::Q6_5 ? "q6_5" : c==Codec::Q8_5 ? "q8_5" : "q4_25";
         if (backend==Metal4Mpp || (backend==Auto && ctx.hasNeuralAccelerators())) {
             if (!slots.mppTried) {
                 slots.mppTried=true;
@@ -220,6 +287,23 @@ struct Kernels::Impl {
         return slots.scalar;
     }
 
+    Pipeline swiglu, prefillCombine, groupedProbe;
+    Pipeline grouped[codecCount][3][2]; // codec, small/16/32, gate/down
+    const Pipeline& lazy(Pipeline& slot, const char* name) {
+        if (!slot.state) slot=load(name);
+        return slot;
+    }
+    const Pipeline& groupedPipeline(Codec c, uint32_t tileM, bool down) {
+        auto& slot=grouped[uint32_t(c)][tileM/16][down];
+        if (!slot.state) {
+            std::string name=tileM ? "grouped_moe_gemm_" : "grouped_moe_small_";
+            name+=down ? "down_" : "gate_up_";
+            if (tileM) name+=std::to_string(tileM)+"_";
+            slot=load((name+std::to_string(uint32_t(c))).c_str());
+        }
+        return slot;
+    }
+
     // Direct indexing by matrix family, codec, tile and rows/lane. The
     // low-level Kernels API can also be used without constructing a decoder.
     struct MultiPipelines {
@@ -229,12 +313,12 @@ struct Kernels::Impl {
     struct CompactMoePipelines {
         Pipeline gateC1, gateC4, downC1, downC4;
     };
-    Pipeline matrices[3][10][17][2];
-    Pipeline rowHoist[10];
-    Pipeline matB4[10];
-    MultiPipelines multiCodec[10];
+    Pipeline matrices[3][codecCount][17][2];
+    Pipeline rowHoist[codecCount];
+    Pipeline matB4[codecCount];
+    MultiPipelines multiCodec[codecCount];
     MultiPipelines multiMixed;
-    CompactMoePipelines moeCompact[10];
+    CompactMoePipelines moeCompact[codecCount];
     const Pipeline& compactMoe(bool isDown, bool isMulti, uint32_t code) {
         auto& entry=moeCompact[code];
         auto& slot=isDown ? (isMulti ? entry.downC4 : entry.downC1)
@@ -320,17 +404,31 @@ struct Kernels::Impl {
     std::vector<std::pair<View,PleRows>> pleChecks;
 #ifdef Q4IOS_TESTING
     std::vector<HotWavePlan> pinnedProbes;
+    std::vector<GroupedWavePlan> groupedProbes;
 #endif
     // A forward pass can consume several rings of cold reads before submit().
     // Return each segment's slots on completion, retaining just its outcome.
     struct Retirement {
+        std::mutex lock;
+        bool released=false;
+        std::atomic<bool> dropped=false;
         std::vector<std::shared_ptr<detail::Transfer>> reads;
         std::vector<std::shared_ptr<void>> leases;
         std::exception_ptr failure;
         double ready=0;
         std::atomic<bool> done=false;
 
-        void complete(bool success) noexcept {
+        void release(bool success) noexcept {
+            if (dropped.load(std::memory_order_acquire)) return;
+            std::unique_lock hold(lock);
+            if (released) {
+                // The other thread has the vectors, but may still be dropping
+                // their owners. A slot is reusable only after the last drop.
+                hold.unlock();
+                dropped.wait(false,std::memory_order_acquire);
+                return;
+            }
+            released=true;
             for (const auto& r:reads) {
                 if (!success) {
                     if (!r->hot) r->fence->failed=true;
@@ -341,8 +439,19 @@ struct Kernels::Impl {
                     } catch (...) { failure=std::current_exception(); }
                 }
             }
-            leases.clear();
-            reads.clear();
+            {
+                decltype(reads) retiredReads;
+                decltype(leases) retiredLeases;
+                reads.swap(retiredReads);
+                leases.swap(retiredLeases);
+                hold.unlock();
+            }
+            dropped.store(true,std::memory_order_release);
+            dropped.notify_all();
+        }
+        void releaseEarly() noexcept { release(true); }
+        void complete(bool success) noexcept {
+            release(success);
             done.store(true,std::memory_order_release);
             done.notify_all();
         }
@@ -351,6 +460,7 @@ struct Kernels::Impl {
         id<MTLCommandBuffer> cmd;
         std::shared_ptr<Retirement> retirement;
         double committed;
+        uint64_t endRouteSeq=0;
     };
     // Metadata and PLE checks span the whole stream, including error paths.
     std::vector<Segment> flight;
@@ -358,6 +468,16 @@ struct Kernels::Impl {
     std::shared_ptr<RouteEventState> routeState=std::make_shared<RouteEventState>();
     uint64_t routeSeq=0, cmdFirstRouteSeq=0;
     double compute=0, stall=0;
+    void retireUpTo(uint64_t value) {
+        // Only an end signal covers all reads in its command and the
+        // preceding queue prefix. A mid-command signal covers no new slots.
+        for (size_t n=flight.size();n;--n) {
+            const auto endSeq=flight[n-1].endRouteSeq;
+            if (!endSeq || endSeq>value) continue;
+            for (size_t i=0;i<n;++i) flight[i].retirement->releaseEarly();
+            break;
+        }
+    }
     void drain() noexcept {
         if (flight.empty()) return;
         // A serial queue normally retires every prefix by the time the
@@ -370,6 +490,13 @@ struct Kernels::Impl {
     }
     struct Slab { MetalBuffer buffer; size_t used=0; };
     std::vector<Slab> metadata;
+    // GPU-only intermediates are consumed in stream order, including across
+    // flushes. A command buffer retains its bindings if a later call grows one.
+    MetalBuffer gdnScratch, qsaScratch;
+    View scratch(MetalBuffer& buffer, size_t bytes) {
+        if (!buffer.impl_ || buffer.size()<bytes) buffer=ctx.resident(up(bytes,page));
+        return {buffer,0,bytes};
+    }
     unsigned pleInFlight=0;
     uint64_t count=0;
     explicit Impl(const MetalContext& m) : ctx(m), device((__bridge id<MTLDevice>)m.device()),
@@ -408,6 +535,8 @@ struct Kernels::Impl {
         auto& slab=metadata.emplace_back(ctx.resident(up(bytes,2*page)),bytes);
         return {slab.buffer,0,bytes};
     }
+    std::pair<View,uint32_t> exclusionMask(uint32_t vocab, uint32_t b,
+                                         std::span<const uint32_t> history, std::span<const uint32_t> suffix);
 
     void run(const Pipeline& pipeline, Grid g, std::initializer_list<View> buffers,
              std::initializer_list<uint32_t> params={}, size_t shared=0, View indirect={}) {
@@ -440,6 +569,31 @@ struct Kernels::Impl {
 #endif
         } else if (g.groups) [enc dispatchThreadgroups:grid threadsPerThreadgroup:block];
         else [enc dispatchThreads:grid threadsPerThreadgroup:block];
+    }
+
+    void groupedWave(const GroupedGrid& grid, const Dimensions& d, Codec c, uint32_t batch, uint32_t tileM,
+                     View x, View pairs, View hidden, View branches, View table,
+                     View gemm, View small, View indirect={}) {
+        const auto h=d.h, i=d.intermediate;
+        check(!(x.offset%16) && !(hidden.offset%16),"unaligned grouped expert input");
+        need(x,size_t(batch)*h*4);
+        need(pairs,size_t(batch)*8*4);
+        need(hidden,size_t(batch)*8*i*4);
+        need(branches,size_t(batch)*8*h*4);
+        auto dispatch=[&](View tiles, bool down, bool large, uint32_t groupsX, uint32_t header) {
+            if (!tiles.bytes) return;
+            auto args=indirect.bytes ? indirect.sub(16*header,16) : View{};
+            uint32_t threads=large ? 128 : 32*(down ? grid.dSimds : grid.gSimds);
+            uint32_t rows=down ? h : i;
+            run(groupedPipeline(c,large ? tileM : 0,down),
+                groups(groupsX,uint32_t(tiles.bytes/sizeof(GroupedTile)),threads),
+                {down ? hidden : x,down ? branches : hidden,table,tiles,pairs},
+                {down ? i : h,rows,rows,0,batch,down ? 2u : 1u},0,args);
+        };
+        dispatch(gemm,false,true,grid.gemmGate,0);
+        dispatch(small,false,false,grid.smallGate,2);
+        dispatch(gemm,true,true,grid.gemmDown,1);
+        dispatch(small,true,false,grid.smallDown,3);
     }
 
     void mat(const Matrix& w, View x, View y, uint32_t batch, uint32_t mode,
@@ -506,6 +660,7 @@ void Kernels::discard() noexcept {
     p.leases.clear();
 #ifdef Q4IOS_TESTING
     p.pinnedProbes.clear();
+    p.groupedProbes.clear();
 #endif
     p.pleChecks.clear();
     p.pleInFlight=0;
@@ -532,12 +687,17 @@ void Kernels::wait(const ReadTicket& ticket) {
     p.held.push_back(std::move(r));
 }
 
-void Kernels::flush() {
+void Kernels::flush() { (void)flushImpl(false); }
+uint64_t Kernels::flushWithEvent() { return flushImpl(true); }
+
+uint64_t Kernels::flushImpl(bool signalRoute) {
     Encoding guard{*this};
     auto& p=*impl_;
-    if (!p.cmd) return;
+    if (!p.cmd && !signalRoute) return 0;
+    if (signalRoute) p.command();
     p.end();
     auto cmd=p.cmd;
+    uint64_t endSeq=0;
     // Use the Phase 2 queue and retirement timelines. Order locks by fence
     // address so two multi-slot submissions cannot deadlock one another.
     auto& fences=p.fences;
@@ -573,6 +733,12 @@ void Kernels::flush() {
         // Reserve before committing so recording a successful submission cannot
         // allocate. A rejected command stays in p.cmd for discard() to drop.
         p.flight.reserve(p.flight.size()+1);
+        if (signalRoute) {
+            check(p.routeSeq!=UINT64_MAX,"route event overflow");
+            endSeq=++p.routeSeq;
+            if (!p.cmdFirstRouteSeq) p.cmdFirstRouteSeq=endSeq;
+            [cmd encodeSignalEvent:p.routeEvent value:endSeq];
+        }
         const uint64_t segFirst=p.cmdFirstRouteSeq;
         const uint64_t segLast=segFirst ? p.routeSeq : 0;
         auto retirement=std::make_shared<Impl::Retirement>();
@@ -605,7 +771,7 @@ void Kernels::flush() {
             retirement->reads.clear();
             throw;
         }
-        p.flight.push_back({cmd,std::move(retirement),committed});
+        p.flight.push_back({cmd,std::move(retirement),committed,endSeq});
         p.cmd=nil;
         p.cmdFirstRouteSeq=0;
         for (auto f:fences) ++f->last;
@@ -613,6 +779,7 @@ void Kernels::flush() {
     // Keep the fences alive until their new values are published and unlocked.
     p.held.clear();
     ++p.count;
+    return endSeq;
 }
 
 uint64_t Kernels::signalEvent() {
@@ -639,7 +806,10 @@ void Kernels::waitEvent(uint64_t value) {
             std::lock_guard hold(p.routeState->lock);
             if (auto fail=p.routeState->findFailure(value)) throw std::runtime_error(fail->error);
         }
-        if ([p.routeEvent waitUntilSignaledValue:value timeoutMS:5]) return;
+        if ([p.routeEvent waitUntilSignaledValue:value timeoutMS:5]) {
+            p.retireUpTo(value);
+            return;
+        }
     }
 }
 
@@ -674,6 +844,11 @@ double Kernels::submit() {
         for (uint32_t j=0;j<pr.hotCount;++j) test::onExpert(pr.hotIds[j]);
         if (plan.includeShared) test::onExpert(plan.dims.experts);
     }
+    if (test::onExpert) for (const auto& plan:p.groupedProbes) {
+        const auto& pr=plan.result();
+        for (uint32_t j=0;j<pr.hotCount;++j) test::onExpert(pr.hotIds[j]);
+        test::onExpert(plan.dims.experts);
+    }
 #endif
     for (const auto& [hashed,gathered]:p.pleChecks)
         check(std::equal(gathered.begin(),gathered.end(),hashed.data<uint64_t>()),
@@ -701,36 +876,54 @@ void Kernels::cacheValues(View fp32, View bf16) {
     impl_->run(impl_->cache_values,{n},{fp32,bf16});
 }
 
+std::pair<View,uint32_t> Kernels::Impl::exclusionMask(uint32_t vocab, uint32_t b,
+        std::span<const uint32_t> history, std::span<const uint32_t> suffix) {
+    check(suffix.empty() || suffix.size()==b-1,"logit history shape");
+    if (history.empty() && suffix.empty()) return {};
+    uint32_t words=(vocab+31)/32;
+    auto mask=reserve(4*b*words);
+    auto row=mask.data<uint32_t>();
+    std::fill_n(row,words,0);
+    auto mark=[&](uint32_t id) {
+        check(id<vocab,"history ID out of range");
+        row[id/32]|=1u<<(id%32);
+    };
+    for (auto id:history) mark(id);
+    for (uint32_t j=1;j<b;++j) {
+        std::copy_n(row,words,row+words);
+        row+=words;
+        if (!suffix.empty()) mark(suffix[j-1]);
+    }
+    return {mask,words};
+}
+
 View Kernels::argmax(View logits, uint32_t vocab, std::span<const uint32_t> history,
                      std::span<const uint32_t> suffix) {
     Encoding guard{*this};
     check(vocab && vocab<=248320,"argmax vocabulary");
     uint32_t b=rows(logits,vocab), chunks=(vocab+511)/512;
     batchSize(b);
-    check(suffix.empty() || suffix.size()==b-1,"argmax history shape");
-    uint32_t words=0;
-    View mask;
-    if (!history.empty() || !suffix.empty()) {
-        words=(vocab+31)/32;
-        mask=impl_->reserve(4*b*words);
-        auto row=mask.data<uint32_t>();
-        std::fill_n(row,words,0);
-        auto mark=[&](uint32_t id) {
-            check(id<vocab,"history ID out of range");
-            row[id/32]|=1u<<(id%32);
-        };
-        for (auto id:history) mark(id);
-        for (uint32_t j=1;j<b;++j) {
-            std::copy_n(row,words,row+words);
-            row+=words;
-            if (!suffix.empty()) mark(suffix[j-1]);
-        }
-    }
+    auto [mask,words]=impl_->exclusionMask(vocab,b,history,suffix);
     auto parts=impl_->reserve(8*b*chunks), ids=impl_->reserve(4*b);
     impl_->run(impl_->argmax_part,groups(chunks,b),{logits,words ? mask : logits,parts},
                {vocab,chunks,words,0});
     impl_->run(impl_->argmax_finish,groups(b),{parts,ids},{vocab,chunks});
     return ids;
+}
+
+View Kernels::topkLogits(View logits, uint32_t vocab, uint32_t k,
+                         std::span<const uint32_t> history, std::span<const uint32_t> suffix) {
+    Encoding guard{*this};
+    check(vocab && vocab<=248320 && k && k<=64,"topkLogits vocabulary or k");
+    uint32_t b=rows(logits,vocab), chunks=(vocab+511)/512;
+    batchSize(b);
+    auto [mask,words]=impl_->exclusionMask(vocab,b,history,suffix);
+    auto out=impl_->reserve(sizeof(TopKPair)*b*k);
+    auto parts=impl_->reserve(8*b*chunks*k);
+    impl_->run(impl_->topk_part,groups(chunks,b,256),{logits,words ? mask : logits,parts},
+               {vocab,chunks,words,k});
+    impl_->run(impl_->topk_finish,groups(b,1,256),{logits,parts,out},{vocab,chunks,words,k});
+    return out;
 }
 
 View Kernels::argmaxShortlist(View logits, View vocabIds, uint32_t count, View out) {
@@ -849,33 +1042,41 @@ void Kernels::linearRows(const Matrix& w, View x, View y, View ids, uint32_t cou
             {w.cols,count,first,w.rows});
 }
 void Kernels::denseGemm(const Matrix& w, View x, View y, uint32_t rowsM, View bias) {
-    denseGemmImpl(w,x,y,rowsM,bias,DenseGemmBackend::Auto);
+    denseGemmImpl(w,x,y,rowsM,bias,DenseGemmBackend::Auto,Epilogue::Linear,0,0);
+}
+void Kernels::denseGemm(const Matrix& w, View x, View y, uint32_t rowsM, Epilogue op,
+                        uint32_t first, uint32_t stride, View bias) {
+    denseGemmImpl(w,x,y,rowsM,bias,DenseGemmBackend::Auto,op,first,stride);
 }
 #ifdef Q4IOS_TESTING
 void Kernels::denseGemmWithBackend(const Matrix& w, View x, View y, uint32_t rowsM,
-                                   View bias, DenseGemmBackend backend) {
-    denseGemmImpl(w,x,y,rowsM,bias,backend);
+                                   View bias, DenseGemmBackend backend, Epilogue op,
+                                   uint32_t first, uint32_t stride) {
+    denseGemmImpl(w,x,y,rowsM,bias,backend,op,first,stride);
 }
 #endif
 void Kernels::denseGemmImpl(const Matrix& w, View x, View y, uint32_t rowsM,
-                            View bias, DenseGemmBackend backend) {
+                            View bias, DenseGemmBackend backend, Epilogue op,
+                            uint32_t first, uint32_t stride) {
     Encoding guard{*this};
     using enum DenseGemmBackend;
     const auto n=w.rows, k=w.cols;
     check(rowsM && n && k>=4 && k%4==0,"dense GEMM dimensions");
-    check(w.codec==Codec::BF16 || w.codec==Codec::FP32 || w.codec==Codec::Q4_25,
-          "dense GEMM codec");
+    check(denseWeight(w),"dense GEMM codec or group size");
+    const uint32_t outStride=stride ? stride : n;
+    check(outStride>=n && first<=outStride-n,"dense GEMM output stride");
+    check(op==Epilogue::Linear || op==Epilogue::MixDown || op==Epilogue::Inject,"dense GEMM epilogue");
     auto needRows=[](const View& v, uint32_t count, size_t stride) {
         check(v.buffer.impl_ && stride<=SIZE_MAX/count,"invalid dense GEMM storage");
         need(v,count*stride);
     };
     needRows(w.data,n,rowBytes(w.codec,k));
     needRows(x,rowsM,sizeof(float)*k);
-    needRows(y,rowsM,sizeof(float)*n);
+    needRows(y,rowsM,sizeof(float)*outStride);
     if (bias.bytes) needRows(bias,1,sizeof(float)*n);
 
     // Metal tensor extents are signed. The base kernels use 64-bit addresses.
-    if (std::max({rowsM,n,k})>INT32_MAX) {
+    if (std::max({rowsM,outStride,k})>INT32_MAX) {
         check(backend!=Metal4Mpp,"dense GEMM exceeds Metal tensor extents");
         if (backend==Auto) backend=impl_->ctx.hasSimdgroupMatrix() ? SimdgroupMatrix : Scalar;
     }
@@ -884,11 +1085,15 @@ void Kernels::denseGemmImpl(const Matrix& w, View x, View y, uint32_t rowsM,
     Grid grid=backend==Metal4Mpp ? groups(tiles(n,32),tiles(rowsM,64),128) :
               backend==SimdgroupMatrix ? groups(tiles(n,64),tiles(rowsM,32),128) :
               groups(tiles(n,32),rowsM);
-    impl_->run(pipeline,grid,{w.data,x,y,bias.bytes ? bias : y},{rowsM,n,k,bias.bytes!=0});
+    impl_->run(pipeline,grid,{w.data,x,y,bias.bytes ? bias : y},
+               {rowsM,n,k,bias.bytes!=0,outStride,first,uint32_t(op),0});
+#ifdef Q4IOS_TESTING
+    if (test::onDenseGemm) test::onDenseGemm(w,rowsM,backend);
+#endif
 }
 void Kernels::embedding(const Matrix& w, View ids, View out, uint32_t batch, uint32_t first) {
     Encoding guard{*this};
-    batchSize(batch);
+    prefillBatchSize(batch);
     need(w.data,size_t(w.rows)*rowBytes(w.codec,w.cols));
     need(ids,batch*4); need(out,batch*w.cols*4);
     impl_->run(impl_->token_embedding,{w.cols,batch},{w.data,ids,out},{w.cols,codec(w),first,w.rows});
@@ -931,11 +1136,12 @@ void Kernels::embeddingCachedFromDeviceId(View cacheData, Codec c, uint32_t numS
 }
 void Kernels::rmsnorm(const Matrix& w, View x, View y, uint32_t width, View gate) {
     Encoding guard{*this};
-    check(width && w.flags<=OFFSET_NORM && codec(w)>=8 && w.cols && w.cols%width==0,"gamma format");
+    check(width && w.flags<=OFFSET_NORM && (w.codec==Codec::BF16 || w.codec==Codec::FP32) && w.cols && w.cols%width==0,"gamma format");
     if (!w.flags) need(gate,x.bytes);
     need(w.data,rowBytes(w.codec,w.cols)); need(y,x.bytes);
     uint32_t totalRows=rows(x,width);
-    if (width>=256) {
+    // Keep Mini's single-simdgroup reduction order for low-RMS GDN heads.
+    if (width>=512) {
         size_t gAlign=w.codec==Codec::BF16 ? 8 : 16;
         bool aligned=(width%4==0) && x.offset%16==0 && y.offset%16==0 &&
                      w.data.offset%gAlign==0 && (w.flags || gate.offset%16==0);
@@ -967,13 +1173,13 @@ void Kernels::mhc_post_norm(View raw, View branch, View scale, const Matrix& gam
     uint32_t totalRows=rows(raw,h);
     check(totalRows%4==0,"HC post norm row count");
     uint32_t b=totalRows/4;
-    check(gamma.flags==OFFSET_NORM && gamma.cols==4*h && codec(gamma)>=8,"HC norm format");
+    check(gamma.flags==OFFSET_NORM && gamma.cols==4*h && (gamma.codec==Codec::BF16 || gamma.codec==Codec::FP32),"HC norm format");
     need(branch,size_t(b)*h*4);
     need(scale,size_t(totalRows)*4);
     need(gamma.data,rowBytes(gamma.codec,gamma.cols));
     need(out,raw.bytes);
     need(normalized,raw.bytes);
-    if (h>=256) {
+    if (h>=512) {
         size_t gAlign=gamma.codec==Codec::BF16 ? 8 : 16;
         bool aligned=(h%4==0) && raw.offset%16==0 && branch.offset%16==0 &&
                      out.offset%16==0 && normalized.offset%16==0 && gamma.data.offset%gAlign==0;
@@ -987,9 +1193,9 @@ void Kernels::mhc_post_norm(View raw, View branch, View scale, const Matrix& gam
 void Kernels::causal_conv4(const Matrix& w, View x, View ring, View y, uint32_t past,
                            uint32_t dilation, bool save, bool narrow, uint32_t slot) {
     Encoding guard{*this};
-    check(w.cols==4 && codec(w)>=8 && (dilation==1 || dilation==3),"conv geometry");
+    check(w.cols==4 && (w.codec==Codec::BF16 || w.codec==Codec::FP32) && (dilation==1 || dilation==3),"conv geometry");
     uint32_t n=w.rows, b=rows(x,n);
-    batchSize(b);
+    save ? batchSize(b) : prefillBatchSize(b);
     need(w.data,n*rowBytes(w.codec,4)); need(y,x.bytes);
     check(slot<16,"invalid ring slot");
     need(ring,std::max(save ? b : 1u,slot+1)*(dilation==1 ? 4 : 9)*n*(narrow ? 2 : 4));
@@ -999,15 +1205,15 @@ void Kernels::ple_hash(View ids, View sizes, View offsets, View out, View histor
                        uint32_t vocab, uint32_t eos, bool save, uint32_t slot) {
     Encoding guard{*this};
     uint32_t b=rows(ids,1);
-    batchSize(b);
+    save ? batchSize(b) : prefillBatchSize(b);
     need(sizes,128); need(offsets,128); need(out,128*b); check(slot<16,"invalid ID history slot");
     need(history,16*std::max(save ? b : 1u,slot+1));
     impl_->run(impl_->ple_hash,groups(1),{ids,sizes,offsets,out,history},{vocab,eos,b,(slot<<1)|uint32_t(save)});
 }
 void Kernels::ple_decode(const ReadTicket& ticket, const Header& h, View out, uint32_t row) {
     Encoding guard{*this};
-    check(h.role==Role::Ple && ticket.size()==16*h.recordStride && row<16,"PLE binding");
-    need(out,(row+1)*h.hidden*4);
+    check(h.role==Role::Ple && ticket.size()==16*h.recordStride && row<maxPrefillChunk,"PLE binding");
+    need(out,(size_t(row)+1)*h.hidden*4);
     wait(ticket);
     ++impl_->pleInFlight;
     auto& t=*ticket.transfer_;
@@ -1016,7 +1222,7 @@ void Kernels::ple_decode(const ReadTicket& ticket, const Header& h, View out, ui
 }
 void Kernels::ple_decode(View staged, Codec c, View out, uint32_t row, uint32_t h) {
     Encoding guard{*this};
-    check((c==Codec::PLE_I8 || c==Codec::PLE_Q4) && (h==256 || h==2048) && row<16,
+    check((c==Codec::PLE_I8 || c==Codec::PLE_Q4) && (h==256 || h==2048) && row<maxPrefillChunk,
           "resident PLE geometry");
     uint32_t stride=c==Codec::PLE_I8 ? sizeof(PleI8Row) : sizeof(PleQ4Row), valid=1;
     need(staged,16*stride); need(out,(row+1)*h*4);
@@ -1031,17 +1237,20 @@ void Kernels::resetRouteStats() {
     std::memset(impl_->routeCounters.data<void>(),0,sizeof(GpuRouteStats));
 }
 void Kernels::moe_router_topk8(View logits, Routes routes, uint32_t batch, uint32_t experts,
-                              uint32_t layer, Routes trace) {
+                              uint32_t layer, Routes trace, MoeRouteConfig route) {
     Encoding guard{*this};
-    batchSize(batch);
+    prefillBatchSize(batch);
+    validateRoute(route);
     check((experts==32 || experts==256) && (layer==UINT32_MAX || layer<41),"router geometry");
     need(logits,batch*experts*4); need(routes.ids,32*batch); need(routes.weights,32*batch);
     bool debug=trace.ids.bytes;
     if (debug) { need(trace.ids,32*batch); need(trace.weights,32*batch); }
     else trace=routes;
+    uint32_t adaptiveBits=std::bit_cast<uint32_t>(route.adaptiveMass);
     impl_->run(impl_->moe_router_topk8,groups(batch),
                {logits,routes.ids,routes.weights,impl_->routeCounters,trace.ids,trace.weights},
-               {experts,layer,debug,0});
+               {experts,layer,uint32_t(debug),route.topK,std::min(route.adaptiveMinK,route.topK),
+                adaptiveBits,0u,0u});
 }
 ExpertBinding Kernels::expert(const ReadTicket& t, const Header& h, uint32_t id) {
     Encoding guard{*this};
@@ -1051,16 +1260,29 @@ ExpertBinding Kernels::expert(const ReadTicket& t, const Header& h, uint32_t id)
     return {id,v.sub(0,gu),v.sub(gu,gu),v.sub(2*gu,down),t};
 }
 
-void Kernels::expert_wave(std::span<const ExpertBinding> bindings, Codec c, const Dimensions& d,
-                          View x, Routes routes, ExpertWork work, uint32_t batch, bool pinnedLayer) {
-    Encoding guard{*this};
-    batchSize(batch);
-    check(!bindings.empty() && bindings.size()<=d.experts+1,"expert wave size");
-    need(routes.ids,batch*32);
-    const uint32_t h=d.h, i=d.intermediate, n=uint32_t(bindings.size());
+#ifdef Q4IOS_TESTING
+// Exercise the real wait, argument-buffer status pointer and retirement
+// failure without constructing an on-disk model or a staging ring.
+ReadTicket Kernels::failedExpertTicket(View record) {
+    need(record,4);
+    auto t=std::make_shared<detail::Transfer>();
+    t->buffer=record.buffer;
+    t->offset=record.offset;
+    t->bytes=record.bytes;
+    t->fence=std::make_shared<detail::Fence>();
+    t->available=impl_->ctx.event();
+    t->generation=1;
+    t->status=impl_->ctx.resident(page);
+    t->publish(std::make_exception_ptr(std::runtime_error("injected cold expert failure")));
+    return ReadTicket(std::move(t));
+}
+#endif
+
+View Kernels::bindExperts(std::span<const ExpertBinding> bindings, Codec c, uint32_t h,
+                          uint32_t i, uint32_t idLimit) {
     std::array<bool,257> seen{};
     for (const auto& e:bindings) {
-        check(e.id<=d.experts && e.id<seen.size() && !seen[e.id],"duplicate or invalid expert");
+        check(e.id<idLimit && e.id<seen.size() && !seen[e.id],"duplicate or invalid expert");
         seen[e.id]=true;
         if (e.ticket.size()) wait(e.ticket);
     }
@@ -1080,7 +1302,7 @@ void Kernels::expert_wave(std::span<const ExpertBinding> bindings, Codec c, cons
         }
         return baseAddress+v.offset;
     };
-    auto table=p.reserve(n*sizeof(ArgExpert));
+    auto table=p.reserve(bindings.size()*sizeof(ArgExpert));
     auto entries=table.data<ArgExpert>();
     size_t gu=i*rowBytes(c,h), down=h*rowBytes(c,i);
     for (const auto& e:bindings) {
@@ -1088,6 +1310,38 @@ void Kernels::expert_wave(std::span<const ExpertBinding> bindings, Codec c, cons
         uint64_t flag=t && !t->hot ? address({t->status,t->statusOffset,4},4) : 0;
         *entries++={address(e.gate,gu),address(e.up,gu),address(e.down,down),flag,e.id,0};
     }
+    return table;
+}
+
+void Kernels::bindHotResources(std::span<const MetalBuffer> resources) {
+    auto& p=*impl_;
+    p.encoder();
+    __unsafe_unretained id<MTLResource> chunk[64];
+    NSUInteger nChunk=0;
+    __unsafe_unretained id<MTLBuffer> prev=nil;
+    for (const auto& buf:resources) {
+        check(buf.impl_!=nullptr,"empty hot expert resource buffer");
+        auto native=(__bridge id<MTLBuffer>)buf.native();
+        if (native==prev) continue;
+        prev=native;
+        chunk[nChunk++]=native;
+        if (nChunk==std::size(chunk)) {
+            [p.enc useResources:chunk count:nChunk usage:MTLResourceUsageRead];
+            nChunk=0;
+        }
+    }
+    if (nChunk) [p.enc useResources:chunk count:nChunk usage:MTLResourceUsageRead];
+}
+
+void Kernels::expert_wave(std::span<const ExpertBinding> bindings, Codec c, const Dimensions& d,
+                          View x, Routes routes, ExpertWork work, uint32_t batch, bool pinnedLayer) {
+    Encoding guard{*this};
+    batchSize(batch);
+    check(!bindings.empty() && bindings.size()<=d.experts+1,"expert wave size");
+    need(routes.ids,batch*32);
+    const uint32_t h=d.h, i=d.intermediate, n=uint32_t(bindings.size());
+    auto table=bindExperts(bindings,c,h,i,d.experts+1);
+    auto& p=*impl_;
     const bool bucketed=batch>=4;
     if (bucketed) {
         uint32_t cap1=std::min(n,8*batch+1);
@@ -1135,7 +1389,7 @@ void Kernels::expert_wave(std::span<const ExpertBinding> bindings, Codec c, cons
 
 HotWavePlan Kernels::probeHotExperts(View hotLayerTable, View routeIds, uint32_t batch,
                                      const Dimensions& d, Codec routedCodec, bool includeShared,
-                                     bool pinnedLayer) {
+                                     bool pinnedLayer, uint32_t budgetLimit, uint32_t budgetUsed) {
     Encoding guard{*this};
     batchSize(batch);
     check(d.experts && d.experts<=256,"hot probe expert count");
@@ -1158,14 +1412,14 @@ HotWavePlan Kernels::probeHotExperts(View hotLayerTable, View routeIds, uint32_t
         const uint32_t dGroups=(d.h+(dSimds*4u)-1)/(dSimds*4u);
         p.run(p.moe_probe_hot_bucketed,groups(1),{hotLayerTable,routeIds,map,probe,p.routeCounters},
               {batch,d.experts,uint32_t(includeShared),cap1,gGroups,dGroups,gGroups,dGroups,
-               uint32_t(pinnedLayer),0u,0u,0u});
+               uint32_t(pinnedLayer),budgetLimit,budgetUsed,0u});
         return {probe,hotLayerTable,map,d,routedCodec,batch,cap1,cap2,includeShared};
     }
     const uint32_t cap1=std::min(n,8*batch+1);
     auto map=p.reserve(32+16*size_t(cap1));
     p.run(p.moe_probe_hot,groups(1),{hotLayerTable,routeIds,map,probe,p.routeCounters},
           {batch,d.experts,uint32_t(includeShared),MatGrid(d.intermediate,batch,true).groupsX,
-           MatGrid(d.h,batch,false).groupsX,uint32_t(pinnedLayer),0u,0u});
+           MatGrid(d.h,batch,false).groupsX,uint32_t(pinnedLayer),budgetLimit,budgetUsed});
     return {probe,hotLayerTable,map,d,routedCodec,batch,cap1,0u,includeShared};
 }
 
@@ -1183,22 +1437,7 @@ void Kernels::dispatchHotWave(const HotWavePlan& plan, View x, ExpertWork work,
     need(work.branches,size_t(b)*h*9*4);
     need(plan.table,size_t(n)*sizeof(HotExpertSlot));
     auto& p=*impl_;
-    p.encoder();
-    __unsafe_unretained id<MTLResource> chunk[64];
-    NSUInteger nChunk=0;
-    __unsafe_unretained id<MTLBuffer> prev=nil;
-    for (const auto& buf:resources) {
-        check(buf.impl_!=nullptr,"empty hot expert resource buffer");
-        auto native=(__bridge id<MTLBuffer>)buf.native();
-        if (native==prev) continue;
-        prev=native;
-        chunk[nChunk++]=native;
-        if (nChunk==std::size(chunk)) {
-            [p.enc useResources:chunk count:nChunk usage:MTLResourceUsageRead];
-            nChunk=0;
-        }
-    }
-    if (nChunk) [p.enc useResources:chunk count:nChunk usage:MTLResourceUsageRead];
+    bindHotResources(resources);
     if (b>=4) {
         need(plan.map,64+16*size_t(plan.cap1+plan.cap2));
         auto slots1=plan.map.sub(64,16*size_t(plan.cap1));
@@ -1227,13 +1466,148 @@ void Kernels::dispatchHotWave(const HotWavePlan& plan, View x, ExpertWork work,
 void Kernels::moe_fused_experts_swiglu(ExpertWork w, Routes r, View gate, ExpertOutput out,
                                       uint32_t b, uint32_t h, bool needDebugOutputs) {
     Encoding guard{*this};
-    batchSize(b);
+    prefillBatchSize(b);
     need(w.branches,9*b*h*4); need(r.weights,32*b); need(gate,4*b);
     if (!needDebugOutputs) out.routed=out.shared=out.output;
     for (auto v:{out.routed,out.shared,out.output}) need(v,b*h*4);
     impl_->run(impl_->moe_fused_experts_swiglu,{h,b},
                {w.branches,r.weights,gate,out.routed,out.shared,out.output},{h,needDebugOutputs});
 }
+void Kernels::swigluMul(View gate, View up, View out, uint32_t count) {
+    Encoding guard{*this};
+    for (const auto& v:{gate,up,out}) need(v,size_t(count)*4);
+    impl_->run(impl_->lazy(impl_->swiglu,"swiglu_mul"),{count},{gate,up,out});
+}
+
+void Kernels::moePrefillCombine(View routedBranches, View sharedOut, Routes routes, View sharedGate,
+                                ExpertOutput out, uint32_t batch, uint32_t h, bool needDebugOutputs) {
+    Encoding guard{*this};
+    prefillBatchSize(batch);
+    check(h && h<=8192,"prefill combine width");
+    size_t bytes=size_t(batch)*h*4;
+    need(routedBranches,8*bytes);
+    need(sharedOut,bytes);
+    need(routes.weights,batch*32);
+    need(sharedGate,batch*4);
+    if (!needDebugOutputs) out.routed=out.shared=out.output;
+    for (const auto& v:{out.routed,out.shared,out.output}) need(v,bytes);
+    impl_->run(impl_->lazy(impl_->prefillCombine,"moe_prefill_combine"),{h,batch},
+               {routedBranches,sharedOut,routes.weights,sharedGate,out.routed,out.shared,out.output},
+               {h,needDebugOutputs});
+}
+
+GroupedWavePlan Kernels::sortAndProbeGroupedExperts(View hotLayerTable, View routeIds, uint32_t batch,
+                                                    const Dimensions& d, Codec routedCodec, bool pinnedLayer,
+                                                    uint32_t gemmThreshold, uint32_t tileM) {
+    Encoding guard{*this};
+    GroupedGrid grid(d,routedCodec,batch,tileM);
+    check(gemmThreshold && !(hotLayerTable.offset%8),"invalid grouped probe parameters");
+    need(hotLayerTable,size_t(d.experts)*sizeof(HotExpertSlot));
+    need(routeIds,size_t(batch)*32);
+    auto& p=*impl_;
+    auto probe=p.reserve(sizeof(GroupedProbeResult));
+    auto pairs=p.reserve(batch*32);
+    auto large=GroupedGrid::capacity(d.experts,batch,tileM);
+    auto small=GroupedGrid::capacity(d.experts,batch,4);
+    auto map=p.reserve(64+sizeof(GroupedTile)*(large+small));
+    p.run(p.lazy(p.groupedProbe,"moe_grouped_sort_probe"),groups(1,1,256),
+          {hotLayerTable,routeIds,pairs,map,probe,p.routeCounters},
+          {batch,d.experts,gemmThreshold,tileM,large,pinnedLayer,
+           grid.gemmGate,grid.gemmDown,grid.smallGate,grid.smallDown});
+    return {probe,hotLayerTable,pairs,map,d,routedCodec,batch,large,small,gemmThreshold,tileM};
+}
+
+void Kernels::dispatchGroupedHotWave(const GroupedWavePlan& plan, View x, View groupedHidden,
+                                     View routedBranches, std::span<const MetalBuffer> resources) {
+    Encoding guard{*this};
+    GroupedGrid grid(plan.dims,plan.codec,plan.batch,plan.tileM);
+    const auto e=plan.dims.experts;
+    check(!(plan.table.offset%8) && !(plan.map.offset%16) &&
+          plan.maxGemmTiles==GroupedGrid::capacity(e,plan.batch,plan.tileM) &&
+          plan.maxSmallTiles==GroupedGrid::capacity(e,plan.batch,4),"invalid grouped hot plan");
+    need(plan.table,size_t(e)*sizeof(HotExpertSlot));
+    size_t large=plan.maxGemmTiles*sizeof(GroupedTile), small=plan.maxSmallTiles*sizeof(GroupedTile);
+    need(plan.map,64+large+small);
+    bindHotResources(resources);
+    impl_->groupedWave(grid,plan.dims,plan.codec,plan.batch,plan.tileM,x,plan.sortedPairs,
+                       groupedHidden,routedBranches,plan.table,
+                       plan.map.sub(64,large),plan.map.sub(64+large,small),plan.map);
+}
+
+void Kernels::dispatchGroupedWave(std::span<const ExpertBinding> bindings, Codec c, const Dimensions& d,
+                                  View x, View sortedPairs, View groupedHidden, View routedBranches,
+                                  std::span<const GroupedTile> gemmTiles, std::span<const GroupedTile> smallTiles,
+                                  uint32_t batch, uint32_t tileM) {
+    Encoding guard{*this};
+    GroupedGrid grid(d,c,batch,tileM);
+    check(!bindings.empty() && bindings.size()<=d.experts,"grouped expert wave size");
+    auto tiles=[&](std::span<const GroupedTile> list, uint32_t step) -> View {
+        if (list.empty()) return {};
+        check(list.size()<=batch*8,"too many grouped tiles");
+        for (const auto& t:list)
+            check(t.tableIdx<bindings.size() && t.count && t.count<=step && t.count<=batch*8 &&
+                  t.startIdx<=batch*8-t.count,"invalid grouped tile");
+        return upload(list.data(),list.size_bytes());
+    };
+    auto large=tiles(gemmTiles,tileM), small=tiles(smallTiles,4);
+    auto table=bindExperts(bindings,c,d.h,d.intermediate,d.experts);
+    impl_->groupedWave(grid,d,c,batch,tileM,x,sortedPairs,groupedHidden,routedBranches,table,large,small);
+#ifdef Q4IOS_TESTING
+    if (test::onExpert) for (const auto& e:bindings) test::onExpert(e.id);
+#endif
+}
+
+static void checkGdnShape(uint32_t d, uint32_t seqLen) {
+    check((d==16 || d==128) && seqLen,"GDN prefill geometry");
+}
+size_t Kernels::gdnChunkwiseScratchBytes(uint32_t d, uint32_t seqLen) {
+    checkGdnShape(d,seqLen);
+    const size_t chunks=1+(seqLen-1)/32;
+    return chunks*32*32*(2*d+32)*sizeof(float); // U, W, M including the padded tail
+}
+static void checkGdn(const View& q, const View& k, const View& v, const View& beta, const View& g,
+                     const View& prevState, const View& outState, const View& y, uint32_t d, uint32_t seqLen) {
+    checkGdnShape(d,seqLen);
+    const size_t heads=size_t(seqLen)*32;
+    for (auto x:{&q,&k,&v,&y}) need(*x,heads*d*4);
+    need(beta,heads*4); need(g,heads*4);
+    need(prevState,32*d*d*4); need(outState,32*d*d*4);
+    check(!((v.offset|prevState.offset|outState.offset|y.offset)&15),"unaligned GDN view");
+}
+void Kernels::gatedDeltanetPrefill(View q, View k, View v, View beta, View g, View prevState,
+                                   View outState, View y, uint32_t d, uint32_t seqLen,
+                                   View scratch, bool forceChunkwise) {
+    Encoding guard{*this};
+    checkGdn(q,k,v,beta,g,prevState,outState,y,d,seqLen);
+    auto& p=*impl_;
+    if (!forceChunkwise && !useChunkwiseGdn(d,seqLen)) {
+        p.run(seqLen==1 ? p.gated_deltanet_step : p.gated_deltanet_prefill,groups(d/4,32),
+              {q,k,v,beta,g,outState,y,prevState},{d,seqLen,0,UINT32_MAX});
+        return;
+    }
+    const auto bytes=gdnChunkwiseScratchBytes(d,seqLen);
+#ifdef Q4IOS_TESTING
+    if (test::onGdnChunkwise) test::onGdnChunkwise(d,seqLen,scratch);
+#endif
+    if (!scratch.bytes) scratch=p.scratch(p.gdnScratch,bytes);
+    need(scratch,bytes);
+    const uint32_t chunks=1+(seqLen-1)/32;
+    const size_t block=size_t(chunks)*32*32*d*4;
+    auto u=scratch.sub(0,block), w=scratch.sub(block,block), m=scratch.sub(2*block,bytes-2*block);
+    p.run(p.gdn_wy_prep_c32,groups(chunks,32,128),{q,k,v,beta,g,u,w,m},{d,seqLen});
+    p.run(d==128 ? p.gdn_wy_recur_c32 : p.gdn_wy_recur_c32_d16,
+          d==128 ? groups(4,32,256) : groups(1,32,64),
+          {q,k,g,u,w,m,prevState,outState,y},{seqLen});
+}
+#ifdef Q4IOS_TESTING
+void Kernels::gatedDeltanetPrefillSerial(View q, View k, View v, View beta, View g, View prevState,
+                                         View outState, View y, uint32_t d, uint32_t seqLen) {
+    Encoding guard{*this};
+    checkGdn(q,k,v,beta,g,prevState,outState,y,d,seqLen);
+    impl_->run(impl_->gated_deltanet_prefill,groups(d/4,32),
+               {q,k,v,beta,g,outState,y,prevState},{d,seqLen,0,UINT32_MAX});
+}
+#endif
 void Kernels::mrope_angles(View positions, View angles, uint32_t r) {
     Encoding guard{*this};
     check(r==8 || r==64,"rotary width");
@@ -1244,11 +1618,11 @@ void Kernels::mrope_angles(View positions, View angles, uint32_t r) {
 uint32_t Kernels::indexScore(const View& q, const View& pooled, const View& scores, const Dimensions& d,
                              uint32_t past, uint32_t b, bool narrow) {
     Encoding guard{*this};
-    batchSize(b);
+    check(b && past<=UINT32_MAX-b,"index score length");
     uint32_t count=(past+b)/4, stride=std::max(count,1u);
     need(scores,size_t(b)*stride*4);
     if (count) {
-        need(q,b*4*d.indexDim()*4); need(pooled,size_t(count)*d.indexDim()*(narrow ? 2 : 4));
+        need(q,size_t(b)*4*d.indexDim()*4); need(pooled,size_t(count)*d.indexDim()*(narrow ? 2 : 4));
         bool aligned=d.indexDim()%128==0 && q.offset%16==0 && pooled.offset%(narrow ? 8 : 16)==0;
         impl_->run(impl_->index_score,groups(count,b),{q,pooled,scores},
                    {d.indexDim(),stride,past,uint32_t(narrow) | (aligned ? 2u : 0u)});
@@ -1256,27 +1630,68 @@ uint32_t Kernels::indexScore(const View& q, const View& pooled, const View& scor
     return stride;
 }
 void Kernels::index_topk(View q, View pooled, View scores, View sel, const Dimensions& d,
-                         uint32_t past, uint32_t b, bool narrow) {
+                         uint32_t past, uint32_t b, bool narrow, bool computeScores) {
     Encoding guard{*this};
+    check(b && past<=UINT32_MAX-b,"index selection length");
     check(d.budget==8 || d.budget==2048,"index budget");
-    need(sel,b*(d.budget+3)*4);
-    auto stride=indexScore(q,pooled,scores,d,past,b,narrow);
-    impl_->run(impl_->index_topk,groups(b,1,d.budget==8 ? 32 : 256),{scores,sel},{past,d.budget,stride,0});
+    need(sel,size_t(b)*(d.budget+3)*4);
+    const bool score=computeScores || (past+b)/4>d.budget/4;
+    auto stride=score ? indexScore(q,pooled,scores,d,past,b,narrow) : 0u;
+    impl_->run(impl_->index_topk,groups(b,1,d.budget==8 ? 32 : 256),
+               {score ? scores : sel,sel},{past,d.budget,stride,0});
 }
 void Kernels::attention(View q, View gates, const AttentionState& state, View selection,
-                        View attended, View gated, const Dimensions& d, uint32_t b) {
+                        View attended, View gated, const Dimensions& d, uint32_t b,
+                        uint32_t activeSlots, uint32_t causalPast) {
     Encoding guard{*this};
-    batchSize(b);
-    uint32_t sg=d.head()==32 ? 1 : 8;
-    for (auto v:{q,gates,attended,gated}) need(v,b*16*d.head()*4);
-    need(selection,b*(d.budget+3)*4);
-    bool aligned=d.head()==256 && q.offset%16==0 && gates.offset%16==0 &&
-                 attended.offset%16==0 && gated.offset%16==0 &&
-                 state.keys.offset%(state.narrow ? 8 : 16)==0 &&
-                 state.values.offset%(state.narrow ? 8 : 16)==0;
-    impl_->run(impl_->qsa_indexer_and_attn,groups(b*16,1,sg*32),
-               {q,gates,state.keys,state.values,selection,attended,gated},
-               {d.head(),d.budget,sg,uint32_t(state.narrow) | (aligned ? 2u : 0u)});
+    check(b && (d.head()==32 || d.head()==256) && d.budget && d.budget<=UINT32_MAX-3,
+          "attention geometry");
+    for (auto v:{q,gates,attended,gated}) need(v,size_t(b)*16*d.head()*4);
+    if (canUseFlashCausalAttention(q,gates,state,attended,gated,d,b,causalPast)) {
+        const size_t bytes=size_t(causalPast+b)*2*d.head()*(state.narrow ? 2 : 4);
+        need(state.keys,bytes);
+        need(state.values,bytes);
+        impl_->run(impl_->qsa_flash_causal_prefill,groups((b+1)/2,2,256),
+                   {q,gates,state.keys,state.values,attended,gated},{b,causalPast,state.narrow,0});
+        return;
+    }
+    need(selection,size_t(b)*(d.budget+3)*4);
+    const bool aligned=alignedAttention(q,gates,state,attended,gated,d);
+    const uint32_t active=activeSlots ? std::min(activeSlots,d.budget) : d.budget;
+    const uint32_t slots=active+3;
+    const bool fixedChunk=d.head()==256 && b<=16;
+    uint32_t splits=1;
+    if (fixedChunk) {
+        // Decode and verification must reduce each row in the same order.
+        // Give the incomplete group of four its own final split.
+        splits=(active+63u)/64u+1u;
+    } else if (d.head()==256 && slots>=64) {
+        // Two KV groups per query. Keep at least 32 slots per split.
+        const uint32_t targetGroups=slots>=512 ? 96u : 32u;
+        const uint32_t baseGroups=2u*b;
+        if (baseGroups<targetGroups) {
+            const uint32_t want=(targetGroups+baseGroups-1u)/baseGroups;
+            const uint32_t maxBySlots=std::max(1u,slots/32u);
+            splits=std::min({want,maxBySlots,32u});
+        }
+    }
+    // A single pass targets the two final outputs. Split passes use the same
+    // bindings for unnormalized O and the (maximum, denominator) pair.
+    View out=attended, aux=gated;
+    if (splits>1) {
+        const size_t rows=b*16*splits, bytes=rows*d.head()*4;
+        auto scratch=impl_->scratch(impl_->qsaScratch,bytes+rows*8);
+        out=scratch.sub(0,bytes);
+        aux=scratch.sub(bytes,rows*8);
+    }
+    const size_t tileBytes=2*8*d.head()*(aligned && state.narrow ? sizeof(uint16_t) : sizeof(float));
+    const uint32_t flags=uint32_t(state.narrow) | (aligned ? 2u : 0u) | (fixedChunk ? 4u : 0u);
+    impl_->run(impl_->qsa_gqa8_split,groups(b,2*splits,256),
+               {q,gates,state.keys,state.values,selection,out,aux},
+               {d.head(),d.budget,active,splits,flags},tileBytes);
+    if (splits>1)
+        impl_->run(impl_->qsa_gqa8_combine,groups(b*16,1,32),
+                   {out,aux,gates,attended,gated},{splits,aligned});
 }
 
 uint64_t Cache::singleKeyBytes(Dimensions d, uint32_t capacity, bool narrow) {
@@ -1390,6 +1805,47 @@ void Cache::restoreSnapshot(std::span<const std::byte> src, uint32_t length,
     history_=history;
 }
 
+size_t Cache::kvPrefixBytes(uint32_t length) const {
+    check(length<=capacity_,"KV prefix exceeds capacity");
+    const size_t elem=narrow_ ? 2 : 4;
+    const size_t kvRow=2*dims_.head()*elem, poolRow=dims_.indexDim()*elem;
+    return qsa_.size()*(2*size_t(length)*kvRow+size_t(length/4)*poolRow);
+}
+static void visitKvRows(std::span<const AttentionState> layers, Dimensions d, bool narrow,
+                        uint32_t length, const auto& visit) {
+    const size_t elem=narrow ? 2 : 4;
+    const size_t kv=size_t(length)*2*d.head()*elem, pool=size_t(length/4)*d.indexDim()*elem;
+    for (const auto& a:layers) {
+        if (kv) {
+            visit(a.keys.data<void>(),kv);
+            visit(a.values.data<void>(),kv);
+        }
+        if (pool) visit(a.pooled.data<void>(),pool);
+    }
+}
+void Cache::visitKvPrefixSlices(uint32_t length, const std::function<void(void*,size_t)>& visit) {
+    check(!batch_ && length<=capacity_,"invalid KV prefix restore");
+    visitKvRows(qsa_,dims_,narrow_,length,visit);
+}
+void Cache::visitKvPrefixSlices(uint32_t length, const std::function<void(const void*,size_t)>& visit) const {
+    check(!batch_ && length<=length_,"invalid KV prefix");
+    visitKvRows(qsa_,dims_,narrow_,length,visit);
+}
+void Cache::saveKvPrefix(std::span<std::byte> dst, uint32_t length) const {
+    check(dst.size()==kvPrefixBytes(length),"invalid KV prefix size");
+    visitKvPrefixSlices(length,[&](const void* data,size_t n) {
+        std::memcpy(dst.data(),data,n);
+        dst=dst.subspan(n);
+    });
+}
+void Cache::restoreKvPrefix(std::span<const std::byte> src, uint32_t length) {
+    check(src.size()==kvPrefixBytes(length),"invalid KV prefix size");
+    visitKvPrefixSlices(length,[&](void* data,size_t n) {
+        std::memcpy(data,src.data(),n);
+        src=src.subspan(n);
+    });
+}
+
 void Cache::reset() {
     restoredSsm_.clear();
     slot_=length_=batch_=0;
@@ -1430,7 +1886,7 @@ void Cache::commitJournals(Kernels& gpu, uint32_t kept) {
 }
 
 void Cache::recurrence(Kernels& gpu, uint32_t layer, const StepInputs& in, StepWork w,
-                       uint32_t b, uint32_t past, GdnState out) {
+                       uint32_t b, uint32_t past, GdnState out, View gdnScratch) {
     const auto& state=gdn_[layer];
     auto ring=live(state.ring);
     if (out.ring.data<void>()!=ring.data<void>()) gpu.copy(ring,out.ring);
@@ -1439,8 +1895,11 @@ void Cache::recurrence(Kernels& gpu, uint32_t layer, const StepInputs& in, StepW
     auto& p=*gpu.impl_;
     p.run(p.gdn_prepare,groups(b*32),{w.conv,in.a,in.beta,in.log.data,in.dt.data,w.q,w.k,w.v,w.beta,w.decay},
           {d,codec(in.log)});
-    // The existing prompt binding reads a distinct, immutable FP32 base.
     auto previous=restoredSsm_.empty() ? live(state.ssm) : restoredSsm_[layer];
+    if (useChunkwiseGdn(d,b)) {
+        gpu.gatedDeltanetPrefill(w.q,w.k,w.v,w.beta,w.decay,previous,out.ssm,w.y,d,b,gdnScratch);
+        return;
+    }
     p.run(b==1 ? p.gated_deltanet_step : p.gated_deltanet_prefill,groups(d/4,32),
           {w.q,w.k,w.v,w.beta,w.decay,out.ssm,w.y,previous},{d,b,0,UINT32_MAX});
 }
@@ -1550,10 +2009,10 @@ struct Decoder::Parameters {
 };
 
 Decoder::Decoder(Kernels& g, Arena& a, const ModelFiles& f, const ResidentCoreLoader& core,
-                 ExpertStreamer& experts, PleStreamer& ple, Trace* trace, RouteStats* stats)
+                 ExpertStreamer& experts, PleStreamer& ple, Trace* trace, RouteStats* stats, MoeRouteConfig route)
     : gpu_(g),arena_(a),files_(f),core_(core),experts_(experts),ple_(ple),trace_(trace),stats_(stats),
-      d_(Dimensions::from(f.header(Role::Core))),params_(std::make_unique<Parameters>()) {
-    hot_.reserve(8*16+1);
+      route_(route),d_(Dimensions::from(f.header(Role::Core))),params_(std::make_unique<Parameters>()) {
+    validateRoute(route_);
     cold_.reserve(8*16);
     auto& w=*params_;
     const std::string embedding=std::string(base)+"embed_tokens.weight";
@@ -1676,13 +2135,19 @@ View Decoder::headRows(View x, View ids) {
     }
     return y;
 }
+bool Decoder::useDenseGemm(const Projection& proj, uint32_t b) const {
+    return prefillMode_ && b>4 && proj.rows>=64 && proj.cols>=4 &&
+        std::all_of(proj.parts.begin(),proj.parts.end(),denseWeight);
+}
 View Decoder::project(const Projection& proj, View x, uint32_t b, Epilogue op, View dst) {
-    check(b && b<=64 && rows(x,proj.cols)==b,"projection dimensions");
+    // MTP fc_hidden flattens four streams per token.
+    check(b && b<=4*maxPrefillChunk && rows(x,proj.cols)==b,"projection dimensions");
     auto y=dst.bytes ? dst : arena_.floats(size_t(b)*proj.rows);
-    // fc_hidden may flatten 16 tokens x 4 streams.
+    const bool dense=useDenseGemm(proj,b);
     uint32_t first=0;
     for (const auto& w:proj.parts) {
-        for (uint32_t t=0;t<b;t+=16) {
+        if (dense) gpu_.denseGemm(w,x,y,b,op,first,proj.rows);
+        else for (uint32_t t=0;t<b;t+=16) {
             auto count=std::min(16u,b-t);
             gpu_.linear(w,x.sub(t*proj.cols*4,count*proj.cols*4),
                         y.sub(t*proj.rows*4,count*proj.rows*4),count,op,first,proj.rows);
@@ -1693,7 +2158,10 @@ View Decoder::project(const Projection& proj, View x, uint32_t b, Epilogue op, V
 }
 std::array<View,4> Decoder::projectMulti(std::initializer_list<MultiSpec> specs, View x, uint32_t b) {
     check(specs.size()>=1 && specs.size()<=4,"projectMulti arity");
-    batchSize(b);
+    // Standalone, unsaved layer calls can also exceed linearMulti's 16 rows.
+    const bool chunked=prefillMode_ || b>16;
+    if (chunked) check(b && b<=4*maxPrefillChunk,"projectMulti batch");
+    else batchSize(b);
     std::array<View,4> outputs{};
     std::vector<Kernels::LinearTarget> targets;
     targets.reserve(8);
@@ -1703,11 +2171,34 @@ std::array<View,4> Decoder::projectMulti(std::initializer_list<MultiSpec> specs,
         check(rows(x,proj.cols)==b,"projectMulti dimensions");
         auto y=s.dst.bytes ? s.dst : arena_.floats(size_t(b)*proj.rows);
         outputs[idx++]=y;
+        if (useDenseGemm(proj,b)) {
+            project(proj,x,b,s.op,y);
+            continue;
+        }
         uint32_t first=0;
         for (const auto& w:proj.parts) {
             targets.push_back({w,y,s.op,first,proj.rows});
             first+=w.rows;
         }
+    }
+    if (chunked) {
+        // Retain fused small projections, e.g. the two 32-row GDN gates.
+        for (size_t first=0;first<targets.size();first+=8) {
+            auto group=std::span(targets).subspan(first,std::min<size_t>(8,targets.size()-first));
+            const size_t pitch=group.front().w.cols*4;
+            std::array<Kernels::LinearTarget,8> part;
+            for (uint32_t t=0;t<b;t+=16) {
+                auto count=std::min(16u,b-t);
+                for (size_t i=0;i<group.size();++i) {
+                    const auto& target=group[i];
+                    const size_t stride=target.stride*4;
+                    part[i]=target;
+                    part[i].y=target.y.sub(t*stride,count*stride);
+                }
+                gpu_.linearMulti({part.data(),group.size()},x.sub(t*pitch,count*pitch),count);
+            }
+        }
+        return outputs;
     }
     if (targets.size()>8) {
         idx=0;
@@ -1733,21 +2224,30 @@ Mix Decoder::mhc_pre_mix(const std::string& p, View streams, bool inject) {
     return mhc_pre_mix(mixer(p,inject),streams,inject);
 }
 Mix Decoder::mhc_pre_mix(const Mixer& w, View streams, bool inject) {
-    return mixNormalized(w,norm(w.gamma,streams,d_.h),inject);
+    return mixNormalized(w,streams,inject,true);
 }
-Mix Decoder::mixNormalized(const Mixer& w, View n, bool inject) {
+Mix Decoder::mixNormalized(const Mixer& w, View n, bool inject, bool needsNorm) {
     uint32_t b=rows(n,d_.wide());
-    View low, inj;
+    const bool reuse=(prefillMode_ || b>16) && !trace_;
+    Mix result;
+    if (reuse) {
+        result.input=arena_.floats(b*d_.h);
+        if (inject) result.inject=arena_.floats(b*w.injection.rows);
+    }
+    auto tmp=arena_.mark();
+    if (needsNorm) n=norm(w.gamma,n,d_.h);
+    View low;
     if (inject) {
-        auto outs=projectMulti({{&w.down,Epilogue::MixDown,{}},{&w.injection,Epilogue::Inject,{}}},n,b);
+        auto outs=projectMulti({{&w.down,Epilogue::MixDown,{}},{&w.injection,Epilogue::Inject,result.inject}},n,b);
         low=outs[0];
-        inj=outs[1];
+        result.inject=outs[1];
     } else {
         low=project(w.down,n,b,Epilogue::MixDown);
     }
     auto gates=project(w.up,low,b);
-    Mix result{arena_.floats(b*d_.h),inj};
+    if (!reuse) result.input=arena_.floats(b*d_.h);
     gpu_.mhc_pre_mix(n,gates,result.input,d_.h);
+    if (reuse) arena_.rewind(tmp);
     if (trace_) {
         const auto& p=w.prefix;
         record(p+"normalized",n); record(p+"low",low); record(p+"mix",gates); record(p+"input",result.input);
@@ -1764,8 +2264,11 @@ View Decoder::gated_deltanet_step(uint32_t layer, View x, Cache& state) {
 View Decoder::gated_deltanet_prefill(uint32_t layer, View x, Cache& state, bool save) {
     Encoding guard{gpu_};
     uint32_t b=rows(x,d_.h), d=d_.indexDim();
-    batchSize(b);
+    save ? batchSize(b) : prefillBatchSize(b);
     check(!state.draft_ && layer%4!=3 && (!save || layer<state.steps_.size()),"GDN cache geometry");
+    const bool reuse=(prefillMode_ || b>16) && !save && !trace_;
+    View out=reuse ? arena_.allocate(x.bytes) : View{};
+    auto tmp=arena_.mark();
     const auto& cache=state.gdn(layer);
     const auto& w=params_->layers.at(layer).gdn;
     Cache::StepInputs local;
@@ -1796,9 +2299,17 @@ View Decoder::gated_deltanet_prefill(uint32_t layer, View x, Cache& state, bool 
             GdnState{arena_.allocate(cache.ring.bytes),arena_.allocate(cache.ssm.bytes)} :
             GdnState{state.working(cache.ring),state.working(cache.ssm)};
     }
-    state.recurrence(gpu_,layer,in,{conv,q,k,v,beta,decay,y},b,state.length_,dest);
+    const auto scratchMark=arena_.mark();
+    View gdnScratch;
+    if (reuse && useChunkwiseGdn(d,b)) {
+        const auto bytes=gpu_.gdnChunkwiseScratchBytes(d,b);
+        if (arena_.remaining()>=bytes+256) gdnScratch=arena_.allocate(bytes);
+    }
+    state.recurrence(gpu_,layer,in,{conv,q,k,v,beta,decay,y},b,state.length_,dest,gdnScratch);
+    if (gdnScratch.bytes) arena_.rewind(scratchMark);
     auto gated=norm(w.gamma,y,d,z);
-    auto out=project(w.out,gated,b);
+    out=project(w.out,gated,b,Epilogue::Linear,out);
+    if (reuse) arena_.rewind(tmp);
     if (trace_) {
         auto p=params_->layers[layer].prefix+"linear_attn.";
         record(p+"conv",conv); record(p+"q",q); record(p+"k",k); record(p+"v",v);
@@ -1812,10 +2323,13 @@ View Decoder::qsa_indexer_and_attn(uint32_t layer, View x, View positions, Cache
     Encoding guard{gpu_};
     uint32_t b=rows(x,d_.h), d=d_.head(), r=d_.rotary(), m=d_.indexDim();
     uint32_t past=state.length_, left=past%4, stride=m+r, complete=(past+b)/4;
-    batchSize(b);
+    save ? batchSize(b) : prefillBatchSize(b);
     check((state.draft_ ? layer==d_.layers : layer<d_.layers && layer%4==3) &&
           b<=state.capacity_-past && (!save || !state.draft_) &&
           rows(positions,3)==b,"QSA cache geometry");
+    const bool reuse=(prefillMode_ || b>16) && !save && !trace_;
+    View out=reuse && !kvOnly ? arena_.allocate(x.bytes) : View{};
+    auto tmp=arena_.mark();
     const auto& a=state.qsa(state.draft_ ? 0 : layer);
     const auto& w=params_->layers[layer].qsa;
     View angles=arena_.floats(b*r);
@@ -1861,12 +2375,41 @@ View Decoder::qsa_indexer_and_attn(uint32_t layer, View x, View positions, Cache
     }
     auto tail=save ? state.journal(gpu_,a.tail,b,false) : state.live(a.tail);
     gpu_.impl_->run(gpu_.impl_->index_tail,{3*stride,b},{candidates,tail},{stride,left,b,save});
-    if (kvOnly) return {};
-    View scores=arena_.floats(b*std::max(complete,1u)), selection=arena_.floats(b*(d_.budget+3));
-    gpu_.index_topk(iq,a.pooled,scores,selection,d_,past,b,a.narrow);
-    View attended=arena_.allocate(q.bytes), gated=arena_.allocate(q.bytes);
-    gpu_.attention(q,gate,a,selection,attended,gated,d_,b);
-    auto out=project(w.out,gated,b);
+    if (kvOnly) {
+        if (reuse) arena_.rewind(tmp);
+        return {};
+    }
+    // 8 MiB covers a full 256-row tile through 32K tokens (8192 pooled keys).
+    constexpr uint32_t maxScores=2'097'152;
+    View selection, attended=arena_.allocate(q.bytes), gated=arena_.allocate(q.bytes);
+    if (size_t(b)*complete<=maxScores) {
+        const uint32_t causalPast=(prefillMode_ && !save) ? past : UINT32_MAX;
+        if (trace_ || !canUseFlashCausalAttention(q,gate,a,attended,gated,d_,b,causalPast)) {
+            const bool computeScores=complete>d_.budget/4;
+            View scores=computeScores ? arena_.floats(size_t(b)*complete) : View{};
+            selection=arena_.floats(b*(d_.budget+3));
+            gpu_.index_topk(iq,a.pooled,scores,selection,d_,past,b,a.narrow,computeScores);
+        }
+        gpu_.attention(q,gate,a,selection,attended,gated,d_,b,std::min(past+b,d_.budget),causalPast);
+    } else {
+        // At this length every strip needs scores and the full slot budget.
+        // The keys are already appended. Only the query offset changes.
+        const auto sub=std::max(1u,maxScores/complete);
+        if (trace_) selection=arena_.floats(b*(d_.budget+3));
+        const auto strip=arena_.mark();
+        View scores=arena_.floats(size_t(sub)*complete);
+        View scratch=trace_ ? View{} : arena_.floats(sub*(d_.budget+3));
+        for (uint32_t off=0;off<b;off+=sub) {
+            const auto n=std::min(sub,b-off);
+            auto part=[&](View v) { return v.sub(off*(v.bytes/b),n*(v.bytes/b)); };
+            auto sel=trace_ ? part(selection) : scratch;
+            gpu_.index_topk(part(iq),a.pooled,scores,sel,d_,past+off,n,a.narrow);
+            gpu_.attention(part(q),part(gate),a,sel,part(attended),part(gated),d_,n);
+        }
+        if (reuse) arena_.rewind(strip);
+    }
+    out=project(w.out,gated,b,Epilogue::Linear,out);
+    if (reuse) arena_.rewind(tmp);
     if (trace_) {
         auto p=params_->layers[layer].prefix+"self_attn.", ip=p+"indexer.";
         record(p+"q",q); record(p+"k",keys); record(p+"v",v); record(p+"gate",gate);
@@ -1883,7 +2426,7 @@ static void stagePle(PleStreamer& ple, std::span<const uint32_t> ids, std::array
         requests[j]=ple.rows(ids[j],hist[1],hist[0]);
         hist={hist[1],ids[j]};
     }
-    ple.lookup(std::span(requests).first(staged.size()),staged);
+    ple.lookup(std::span(requests).first(staged.size()),staged,ids.first(staged.size()));
 }
 
 View Decoder::ple_layer1_inject(View streams, std::span<const uint32_t> ids, Cache& state, bool save) {
@@ -1894,14 +2437,28 @@ View Decoder::inject(View streams, std::span<const uint32_t> ids, Cache& state, 
     Encoding guard{gpu_};
     const auto& w=params_->ple;
     uint32_t b=rows(streams,d_.wide());
-    batchSize(b);
+    save ? batchSize(b) : prefillBatchSize(b);
     check(!state.draft_ && ids.size()==b,"PLE cache geometry");
+    if (ple_.mode()==PleMode::Zero) {
+        auto& hist=state.history_;
+        for (uint32_t t=0;t<b;++t) {
+            hist={hist[1],ids[t]};
+            if (save) state.saved_[t]=hist;
+        }
+        ple_.recordBypass(uint64_t(b)*16);
+        return streams;
+    }
     auto& cache=state.ple_;
     // Keep the GPU's record IDs outside recycled layer scratch until
     // completion. The CPU can start reading before the GPU reaches the hash.
     View words=gpu_.upload(ids.data(),ids.size_bytes()), hashes=gpu_.impl_->reserve(b*sizeof(PleRows));
     auto history=save ? state.journal(gpu_,cache.ids,b,true) : state.live(cache.ids);
     gpu_.ple_hash(words,w.sizes.data,w.offsets.data,hashes,history,d_.vocab,d_.eos,save);
+    const bool reuse=(prefillMode_ || b>16) && !save && !trace_;
+    View out=reuse ? arena_.allocate(streams.bytes) : View{};
+    auto tmp=arena_.mark();
+    View z=reuse ? arena_.allocate(streams.bytes) : View{};
+    auto projectionScratch=arena_.mark();
     auto emb=arena_.floats(b*d_.h);
     std::array<ReadTicket,16> next;
     for (uint32_t t=0;t<b;++t) {
@@ -1910,7 +2467,7 @@ View Decoder::inject(View streams, std::span<const uint32_t> ids, Cache& state, 
         auto& hist=state.history_;
         if (staged.empty()) {
             auto free=ple_.slotCount()-gpu_.impl_->pleInFlight;
-            staged=std::span(next).first(std::min(b-t,free));
+            staged=std::span(next).first(std::min({b-t,free,uint32_t(next.size())}));
             stagePle(ple_,ids.subspan(t),hist,staged);
         }
         auto requested=ple_.rows(ids[t],hist[1],hist[0]);
@@ -1919,18 +2476,25 @@ View Decoder::inject(View streams, std::span<const uint32_t> ids, Cache& state, 
         gpu_.impl_->pleChecks.emplace_back(hashes.sub(t*128,128),requested);
         gpu_.ple_decode(ticket,files_.header(Role::Ple),emb,t);
         hist={hist[1],ids[t]};
-        state.saved_[t]=hist;
+        if (save) state.saved_[t]=hist;
     }
-    auto key=norm(w.keyNorm,project(w.key,emb,b),d_.h);
-    auto query=norm(w.queryNorm,streams,d_.h);
+    // The wide output is free until the final residual. Reuse it for
+    // unnormalized keys and then queries in command order.
+    auto key=norm(w.keyNorm,project(w.key,emb,b,Epilogue::Linear,out),d_.h);
+    auto query=reuse ? out : arena_.allocate(streams.bytes);
+    gpu_.rmsnorm(w.queryNorm,streams,query,d_.h);
     auto value=project(w.value,emb,b);
-    View gate=arena_.floats(b*4), z=arena_.allocate(streams.bytes);
+    View gate=arena_.floats(b*4);
+    if (!reuse) z=arena_.allocate(streams.bytes);
     gpu_.impl_->run(gpu_.impl_->ple_gate,groups(b*4),{key,query,value,gate,z},{d_.h});
+    if (reuse) arena_.rewind(projectionScratch);
     auto n=norm(w.convNorm,z,d_.h);
-    View conv=arena_.allocate(n.bytes), branch=arena_.allocate(n.bytes), out=arena_.allocate(n.bytes);
+    View conv=arena_.allocate(n.bytes), branch=reuse ? n : arena_.allocate(n.bytes);
+    if (!reuse) out=arena_.allocate(n.bytes);
     auto ring=save ? state.journal(gpu_,cache.ring,b,true) : state.live(cache.ring);
     gpu_.causal_conv4(w.conv,n,ring,conv,state.length_,3,save,state.narrow_);
     gpu_.impl_->run(gpu_.impl_->ple_layer1_inject,{b*d_.wide()},{streams,z,conv,branch,out});
+    if (reuse) arena_.rewind(tmp);
     if (trace_) {
         auto p=params_->layers[pleLayer].prefix+"ple.";
         record(p+"rows",hashes); record(p+"embedding",emb); record(p+"gate",gate);
@@ -1946,10 +2510,11 @@ uint32_t SpecBudget::prefix(const uint32_t* ids, const HotExpertSlot* table, uin
     for (uint32_t row=0;row<batch;++row) {
         for (unsigned i=0;i<8;++i) {
             auto e=*ids++;
+            if (e>=256) continue;
             if (row && !seen[e] && !table[e].gate) ++cold;
             seen[e]=true;
         }
-        if (used+cold<=limit) {
+        if (uint64_t(used)+cold<=limit) {
             keep=row+1;
             charge=cold;
         }
@@ -1959,10 +2524,125 @@ uint32_t SpecBudget::prefix(const uint32_t* ids, const HotExpertSlot* table, uin
     return keep;
 }
 
+View Decoder::prefillMoe(uint32_t layer, View x, uint32_t b) {
+    prefillBatchSize(b);
+    const auto& l=params_->layers.at(layer);
+    const auto& h=files_.header(Role::Routed);
+    const auto width=d_.h, inter=d_.intermediate;
+    const auto rowsH=size_t(b)*width, rowsI=size_t(b)*inter;
+    auto hot=experts_.snapshotLayer(layer);
+    ExpertOutput out{{},{},arena_.floats(rowsH)};
+    if (trace_) {
+        out.routed=arena_.floats(rowsH);
+        out.shared=arena_.floats(rowsH);
+    }
+    const auto tmp=arena_.mark();
+    auto projections=projectMulti({{&l.router},{&l.sharedGate}},x,b);
+    auto logits=projections[0], gate=projections[1];
+    Routes r{arena_.floats(b*8),arena_.floats(b*8)}, ranked;
+    if (trace_) ranked={arena_.floats(b*8),arena_.floats(b*8)};
+    gpu_.moe_router_topk8(logits,r,b,d_.experts,layer,ranked,route_);
+    auto plan=gpu_.sortAndProbeGroupedExperts(hot.layerTable,r.ids,b,d_,h.codec,hot.fullyPinned,8,16);
+    // End the probe after the previous layer's slot fences. AGX may defer
+    // a mid-command CPU wakeup until after the resident work.
+    gpu_.impl_->leases.push_back(hot.lease);
+    const auto seq=hot.fullyPinned ? 0 : gpu_.flushWithEvent();
+    auto groupedHidden=arena_.floats(8*rowsI), routedBranches=arena_.floats(8*rowsH);
+    auto sharedOut=arena_.floats(rowsH);
+    if (hot.hasHotRouted) {
+        gpu_.dispatchGroupedHotWave(plan,x,groupedHidden,routedBranches,hot.resources);
+        if (!hot.fullyPinned) gpu_.impl_->leases.push_back(hot.lease);
+    }
+
+    // The shared expert runs even on all-cold layers. The serial queue
+    // consumes its scratch before any later wave or layer can reuse it.
+    const auto sharedScratch=arena_.mark();
+    auto sGate=arena_.floats(rowsI), sUp=arena_.floats(rowsI), sHidden=arena_.floats(rowsI);
+    const auto c=l.sharedCodec;
+    Matrix gateW{l.shared.gate,c,inter,width}, upW{l.shared.up,c,inter,width};
+    Matrix downW{l.shared.down,c,width,inter};
+    // Gate and Up have identical geometry. Down groups along the intermediate axis.
+    if (inter>=64 && denseWeight(gateW) && denseWeight(downW)) {
+        gpu_.denseGemm(gateW,x,sGate,b);
+        gpu_.denseGemm(upW,x,sUp,b);
+        gpu_.swigluMul(sGate,sUp,sHidden,b*inter);
+        gpu_.denseGemm(downW,sHidden,sharedOut,b);
+    } else {
+        for (uint32_t off=0;off<b;off+=16) {
+            auto n=std::min(16u,b-off);
+            auto part=[&](View v) { return v.sub(off*(v.bytes/b),n*(v.bytes/b)); };
+            gpu_.linear(gateW,part(x),part(sGate),n);
+            gpu_.linear(upW,part(x),part(sUp),n);
+            gpu_.swigluMul(part(sGate),part(sUp),part(sHidden),n*inter);
+            gpu_.linear(downW,part(sHidden),part(sharedOut),n);
+        }
+    }
+    if (!trace_) arena_.rewind(sharedScratch);
+    if (hot.fullyPinned) {
+#ifdef Q4IOS_TESTING
+        if (test::onExpert) gpu_.impl_->groupedProbes.push_back(plan);
+#endif
+    } else {
+        // Queue the resident work before waking for cold reads. The end
+        // signal retires only the queue prefix through the probe.
+        gpu_.flush();
+        gpu_.waitEvent(seq);
+        const auto& pr=plan.result();
+        experts_.recordHotHits(layer,{pr.hotIds,pr.hotCount});
+        if (stats_) {
+            stats_->records+=pr.uniqueCount;
+            stats_->hot+=pr.hotCount;
+            stats_->coldLayers+=pr.coldCount>0;
+        }
+        hot.lease.reset();
+#ifdef Q4IOS_TESTING
+        if (test::onExpert) {
+            for (uint32_t j=0;j<pr.hotCount;++j) test::onExpert(pr.hotIds[j]);
+            test::onExpert(d_.experts);
+        }
+#endif
+        // Give each wave its own completion handler so the final slots
+        // can retire independently of the next layer's hot work.
+        const auto waveLimit=std::max(1u,experts_.slotCount()/2u);
+        struct Release {
+            std::vector<ExpertBinding>& wave;
+            ~Release() { wave.clear(); }
+        } release{cold_};
+        std::vector<GroupedTile> gemmTiles, smallTiles;
+        for (uint32_t at=0;at<pr.coldCount;at+=waveLimit) {
+            const auto waveCount=std::min(waveLimit,pr.coldCount-at);
+            gemmTiles.clear();
+            smallTiles.clear();
+            for (uint32_t j=0;j<waveCount;++j) {
+                const auto id=pr.coldIds[at+j];
+                cold_.push_back(gpu_.expert(experts_.request(layer,id),h,id));
+                const uint32_t count=pr.expertCounts[id], start=pr.expertOffsets[id];
+                const bool gemm=count>=plan.gemmThreshold;
+                const auto step=gemm ? plan.tileM : 4u;
+                auto& tiles=gemm ? gemmTiles : smallTiles;
+                for (uint32_t i=0;i<count;i+=step)
+                    tiles.push_back({j,start+i,std::min(step,count-i),0});
+            }
+            gpu_.dispatchGroupedWave(cold_,h.codec,d_,x,plan.sortedPairs,groupedHidden,routedBranches,
+                                     gemmTiles,smallTiles,b,plan.tileM);
+            cold_.clear();
+            gpu_.flush();
+        }
+    }
+    gpu_.moePrefillCombine(routedBranches,sharedOut,r,gate,out,b,width,trace_!=nullptr);
+    if (trace_) {
+        auto p=l.prefix+"mlp.";
+        record(p+"logits",logits); record(p+"ids",ranked.ids); record(p+"weights",ranked.weights);
+        record(p+"routed",out.routed); record(p+"shared",out.shared); record(p+"output",out.output);
+    } else arena_.rewind(tmp);
+    return out.output;
+}
+
 View Decoder::moe(uint32_t layer, View x, SpecBudget* budget) {
     Encoding guard{gpu_};
     auto& l=params_->layers.at(layer);
     uint32_t b=rows(x,d_.h);
+    if (prefillMode_ && !budget) return prefillMoe(layer,x,b);
     batchSize(b);
     const auto& h=files_.header(Role::Routed);
     auto hot=experts_.snapshotLayer(layer);
@@ -1983,7 +2663,7 @@ View Decoder::moe(uint32_t layer, View x, SpecBudget* budget) {
     }
     Routes r{arena_.floats(b*8),arena_.floats(b*8)}, ranked;
     if (trace_) ranked={arena_.floats(b*8),arena_.floats(b*8)};
-    gpu_.moe_router_topk8(logits,r,b,d_.experts,layer,ranked);
+    gpu_.moe_router_topk8(logits,r,b,d_.experts,layer,ranked,route_);
     ExpertWork work{arena_.floats(b*9*d_.intermediate),arena_.floats(b*9*d_.h)};
     // Running the predictor alongside the actual router avoids a second
     // readback and the scalar CPU loop over the next BF16 matrix.
@@ -1992,141 +2672,129 @@ View Decoder::moe(uint32_t layer, View x, SpecBudget* budget) {
         if (!predicted.bytes)
             predicted=project(params_->layers[layer+1].router,x.sub(0,forecastRows*d_.h*4),forecastRows);
         forecast={arena_.floats(8*forecastRows),arena_.floats(8*forecastRows)};
-        gpu_.moe_router_topk8(predicted,forecast,forecastRows,d_.experts);
+        gpu_.moe_router_topk8(predicted,forecast,forecastRows,d_.experts,UINT32_MAX,{},route_);
         ++stats_->forecasts;
     }
-    bool pipeline=false;
-    if (hot.fullyPinned || b==1) {
-        auto plan=gpu_.probeHotExperts(hot.layerTable,r.ids,b,d_,h.codec,includeShared,hot.fullyPinned);
-        auto seq=hot.fullyPinned ? 0 : gpu_.signalEvent();
+    const bool applyBudget=budget && budget->limit && b>1;
+    auto plan=gpu_.probeHotExperts(hot.layerTable,r.ids,b,d_,h.codec,includeShared,hot.fullyPinned,
+                                   applyBudget ? budget->limit : 0u,applyBudget ? budget->used : 0u);
+    if (hot.fullyPinned) {
         gpu_.dispatchHotWave(plan,x,work,hot.resources);
         gpu_.impl_->leases.push_back(hot.lease);
-        if (hot.fullyPinned) {
-            if (!includeShared) gpu_.expert_wave({&l.shared,1},l.sharedCodec,d_,x,r,work,b);
+        if (!includeShared) gpu_.expert_wave({&l.shared,1},l.sharedCodec,d_,x,r,work,b);
 #ifdef Q4IOS_TESTING
-            if (test::onExpert) gpu_.impl_->pinnedProbes.push_back(plan);
+        if (test::onExpert) gpu_.impl_->pinnedProbes.push_back(plan);
 #endif
-        } else {
-            gpu_.flush();
-            gpu_.waitEvent(seq);
-            const auto& pr=plan.result();
-            experts_.recordHotHits(layer,{pr.hotIds,pr.hotCount});
-            if (stats_) {
-                stats_->records+=pr.uniqueCount;
-                stats_->hot+=pr.hotCount;
-                stats_->coldLayers+=pr.coldCount>0;
-            }
-            // The command owns the table until both indirect projections retire.
-            hot.lease.reset();
-            const auto limit=experts_.slotCount();
-            struct Release {
-                std::vector<ExpertBinding>& wave;
-                ~Release() { wave.clear(); }
-            } release{cold_};
-            auto request=[&](uint32_t start) {
-                for (auto j=start;j<std::min(pr.coldCount,start+limit);++j) {
-                    auto id=pr.coldIds[j];
-                    cold_.push_back(gpu_.expert(experts_.request(layer,id),h,id));
-                }
-            };
-            if (pr.coldCount) request(0);
-#ifdef Q4IOS_TESTING
-            if (test::onExpert) {
-                for (uint32_t j=0;j<pr.hotCount;++j) test::onExpert(pr.hotIds[j]);
-                if (includeShared) test::onExpert(d_.experts);
-            }
-#endif
-            if (!includeShared) gpu_.expert_wave({&l.shared,1},l.sharedCodec,d_,x,r,work,b);
-            for (uint32_t at=0;at<pr.coldCount;at+=limit) {
-                if (at) {
-                    gpu_.flush();
-                    request(at);
-                }
-                gpu_.expert_wave(cold_,h.codec,d_,x,r,work,b);
-                if (stats_ && stats_->segmented && pr.hotCount && b<=3 && layer+1<d_.layers)
-                    pipeline=std::any_of(cold_.begin(),cold_.end(),[](const auto& e) { return !e.ticket.ready(); });
-                cold_.clear();
-            }
-            if (prefetch) {
-                auto useful=experts_.stats().useful;
-                if (!wantForecast && l.forecast.issued) experts_.discardPrefetch();
-                l.forecast.observe(pr.coldCount,pr.uniqueCount,useful);
-                if (wantForecast) params_->layers[layer+1].forecast.joined=useful;
-            }
-        }
     } else {
-        auto& hotBindings=hot_;
-        auto& coldBindings=cold_;
-        struct Release {
-            std::vector<ExpertBinding>& hot;
-            std::vector<ExpertBinding>& cold;
-            ~Release() { hot.clear(); cold.clear(); }
-        } release{hotBindings,coldBindings};
-        std::array<uint32_t,128> remaining;
-        size_t pending=0;
-        const auto limit=experts_.slotCount();
-        auto bind=[&](uint32_t id, const ReadTicket& ticket) {
-            auto& wave=ticket.pinned() ? hotBindings : coldBindings;
-            wave.push_back(gpu_.expert(ticket,h,id));
-        };
-        auto dispatch=[&] {
-            if (!hotBindings.empty()) gpu_.expert_wave(hotBindings,h.codec,d_,x,r,work,b,false);
-            if (!coldBindings.empty()) {
-                const bool mixed=stats_ && stats_->segmented && !hotBindings.empty();
-                if (mixed && b>3) gpu_.flush();
-                gpu_.expert_wave(coldBindings,h.codec,d_,x,r,work,b);
-                if (mixed && b<=3 && layer+1<d_.layers) {
-                    pipeline=std::any_of(coldBindings.begin(),coldBindings.end(),
-                                         [](const auto& e) { return !e.ticket.ready(); });
-                }
-            }
-            hotBindings.clear();
-            coldBindings.clear();
-        };
-        gpu_.submit();
-        auto ids=r.ids.data<uint32_t>();
-        if (budget && budget->limit) {
-            b=budget->prefix(ids,hot.layerTable.data<HotExpertSlot>(),b);
+        // AGX can defer a mid-command CPU wakeup through the hot wave.
+        // End the probe command after the previous layer's slot fences.
+        gpu_.impl_->leases.push_back(hot.lease);
+        const auto seq=gpu_.flushWithEvent();
+        if (hot.hasHotRouted) {
+            // Queue both resident projections before the CPU starts cold I/O.
+            gpu_.dispatchHotWave(plan,x,work,hot.resources);
+            if (!includeShared) {
 #ifdef Q4IOS_TESTING
-            if (test::forceVerifyWidth) b=std::clamp(test::forceVerifyWidth(layer,b),1u,b);
+                // Report shared with the routed hits after the first demand wave.
+                struct Restore {
+                    decltype(test::onExpert) saved=std::exchange(test::onExpert,{});
+                    ~Restore() { test::onExpert=std::move(saved); }
+                } restore;
 #endif
-            x=x.sub(0,b*d_.h*4);
-            r={r.ids.sub(0,b*32),r.weights.sub(0,b*32)};
-            gate=gate.sub(0,b*4);
+                gpu_.expert_wave({&l.shared,1},l.sharedCodec,d_,x,r,work,b);
+            }
+            gpu_.impl_->leases.push_back(hot.lease);
+            gpu_.flush();
         }
-        hot.lease.reset();
-        std::array<uint32_t,128> storage;
-        std::copy_n(ids,8*b,storage.begin());
-        std::span<uint32_t> selected(storage.data(),8*b);
-        std::sort(selected.begin(),selected.end());
-        selected=selected.first(std::unique(selected.begin(),selected.end())-selected.begin());
-        for (auto e:selected) {
-            auto ticket=coldBindings.size()<limit ? experts_.request(layer,e) : experts_.tryPinned(layer,e);
-            if (!ticket.size()) remaining[pending++]=e;
-            else bind(e,ticket);
+        gpu_.waitEvent(seq);
+        const auto& pr=plan.result();
+        uint32_t activeB=applyBudget ? pr.activeBatch : b;
+        uint32_t hotCount=pr.hotCount, coldCount=pr.coldCount, uniqueCount=pr.uniqueCount;
+        const uint32_t* hotIdsPtr=pr.hotIds;
+        const uint32_t* coldIdsPtr=pr.coldIds;
+        if (applyBudget) {
+            budget->used+=pr.budgetCharge;
+            budget->saved+=pr.budgetSaved;
         }
-        const uint32_t hotCount=uint32_t(hotBindings.size());
-        const uint32_t coldCount=uint32_t(selected.size())-hotCount;
+#ifdef Q4IOS_TESTING
+        std::array<uint32_t,128> filteredHot, filteredCold;
+        if (applyBudget && test::forceVerifyWidth) {
+            activeB=std::clamp(test::forceVerifyWidth(layer,activeB),1u,activeB);
+            if (activeB<pr.activeBatch) {
+                const auto* ids=r.ids.data<uint32_t>();
+                const auto* table=hot.layerTable.data<HotExpertSlot>();
+                std::array<bool,256> selected{};
+                for (uint32_t j=0;j<8*activeB;++j)
+                    if (ids[j]<d_.experts) selected[ids[j]]=true;
+                hotCount=coldCount=0;
+                for (uint32_t e=0;e<d_.experts;++e) if (selected[e]) {
+                    if (table[e].gate) filteredHot[hotCount++]=e;
+                    else filteredCold[coldCount++]=e;
+                }
+                hotIdsPtr=filteredHot.data();
+                coldIdsPtr=filteredCold.data();
+                uniqueCount=hotCount+coldCount;
+            }
+        }
+#endif
+        experts_.recordHotHits(layer,{hotIdsPtr,hotCount});
         if (stats_) {
-            stats_->records+=selected.size();
+            stats_->records+=uniqueCount;
             stats_->hot+=hotCount;
             stats_->coldLayers+=coldCount>0;
         }
-        if (includeShared && !hotBindings.empty()) hotBindings.push_back(l.shared);
-        else gpu_.expert_wave({&l.shared,1},l.sharedCodec,d_,x,r,work,b);
-        dispatch();
-        for (size_t at=0;at<pending;at+=limit) {
-            gpu_.submit();
-            for (size_t j=at;j<std::min(pending,at+limit);++j) {
-                auto e=remaining[j];
-                bind(e,experts_.request(layer,e));
+        // A shared-only wave stays in the cold command. Its indirect map
+        // uses the original batch even when the budget shortens the prefix.
+        View origX;
+        ExpertWork origWork;
+        if (!hot.hasHotRouted && includeShared) {
+            origX=x;
+            origWork=work;
+            gpu_.impl_->leases.push_back(hot.lease);
+        }
+        hot.lease.reset();
+        if (activeB!=b) {
+            b=activeB;
+            x=x.sub(0,size_t(b)*d_.h*4);
+            r={r.ids.sub(0,b*32),r.weights.sub(0,b*32)};
+            gate=gate.sub(0,b*4);
+            work={work.hidden.sub(0,size_t(b)*9*d_.intermediate*4),
+                  work.branches.sub(0,size_t(b)*9*d_.h*4)};
+        }
+        const auto limit=experts_.slotCount();
+        struct Release {
+            std::vector<ExpertBinding>& wave;
+            ~Release() { wave.clear(); }
+        } release{cold_};
+        auto request=[&](uint32_t start) {
+            for (auto j=start;j<std::min(coldCount,start+limit);++j) {
+                auto id=coldIdsPtr[j];
+                cold_.push_back(gpu_.expert(experts_.request(layer,id),h,id));
             }
-            dispatch();
+        };
+        if (coldCount) request(0);
+#ifdef Q4IOS_TESTING
+        if (test::onExpert) {
+            for (uint32_t j=0;j<hotCount;++j) test::onExpert(hotIdsPtr[j]);
+            if (hot.hasHotRouted || includeShared) test::onExpert(d_.experts);
+        }
+#endif
+        if (!hot.hasHotRouted) {
+            if (includeShared) gpu_.dispatchHotWave(plan,origX,origWork,hot.resources);
+            else gpu_.expert_wave({&l.shared,1},l.sharedCodec,d_,x,r,work,b);
+        }
+        for (uint32_t at=0;at<coldCount;at+=limit) {
+            if (at) {
+                gpu_.flush();
+                request(at);
+            }
+            gpu_.expert_wave(cold_,h.codec,d_,x,r,work,b);
+            cold_.clear();
         }
         if (prefetch) {
             auto useful=experts_.stats().useful;
             if (!wantForecast && l.forecast.issued) experts_.discardPrefetch();
-            l.forecast.observe(coldCount,uint32_t(selected.size()),useful);
+            l.forecast.observe(coldCount,uniqueCount,useful);
             if (wantForecast) params_->layers[layer+1].forecast.joined=useful;
         }
     }
@@ -2136,7 +2804,6 @@ View Decoder::moe(uint32_t layer, View x, SpecBudget* budget) {
         out.shared=arena_.floats(b*d_.h);
     }
     gpu_.moe_fused_experts_swiglu(work,r,gate,out,b,d_.h,trace_!=nullptr);
-    if (pipeline) gpu_.flush();
     if (forecast.ids.bytes) {
         auto ids=forecast.ids.data<uint32_t>();
         auto weights=forecast.weights.data<float>();
@@ -2145,7 +2812,7 @@ View Decoder::moe(uint32_t layer, View x, SpecBudget* budget) {
         constexpr float meanWeight=1.f/8;
         for (uint32_t k=0;k<8;++k)
             for (uint32_t row=0;row<std::min(b,forecastRows);++row)
-                if (weights[row*8+k]>=meanWeight) ranked[count++]=ids[row*8+k];
+                if (ids[row*8+k]<d_.experts && weights[row*8+k]>=meanWeight) ranked[count++]=ids[row*8+k];
         params_->layers[layer+1].forecast.issued=experts_.prefetchNext(layer,{ranked.data(),count});
     }
     if (trace_) {
@@ -2214,9 +2881,27 @@ Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const
                         const DeviceToken* token, SpecBudget* budget, View shortlistIds) {
     Encoding guard{gpu_};
     const size_t count=token ? 1 : ids.size();
-    check(count && count<=16 && (positions.empty() || positions.size()==count) &&
+    const bool isPrefillOrRebase=(head==Head::None || head==Head::Last || head==Head::DraftKV) &&
+                                 !journal && !budget;
+    check(count && count<=(isPrefillOrRebase ? maxPrefillChunk : 16u) &&
+          (positions.empty() || positions.size()==count) &&
           c.dims_.h==d_.h && count<=c.capacity_-c.length_ &&
           (!journal || !c.draft_),"forward shape or capacity");
+    struct Restore {
+        bool& mode;
+        bool previous;
+        ExpertStreamer* pool;
+        bool frozen;
+        ~Restore() {
+            mode=previous;
+            if (pool) pool->setClockFrozen(frozen);
+        }
+    };
+    // Draft KV rebase can overlap retirement of the final target layer's cold reads.
+    const bool freeze=!c.draft_ && isPrefillOrRebase && count>1;
+    Restore restore{prefillMode_,prefillMode_,freeze ? &experts_ : nullptr,freeze && experts_.clockFrozen()};
+    prefillMode_=isPrefillOrRebase && count>4;
+    if (freeze) experts_.setClockFrozen(true);
     // Continuing without an explicit crop accepts the whole previous batch.
     if (c.batch_) c.crop(gpu_,c.batch_);
     auto b=uint32_t(count);
@@ -2238,7 +2923,7 @@ Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const
                                  (c.draft_ ? 1 : d_.layers/4);
         }
     }
-    Position text[16];
+    std::array<Position,maxPrefillChunk> text;
     for (uint32_t i=0;i<b;++i) {
         if (!token) check(ids[i]<d_.vocab,"token outside vocabulary");
         if (positions.empty()) {
@@ -2251,12 +2936,13 @@ Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const
     // small ring can service the remainder in waves at layer one.
     std::array<ReadTicket,16> tickets;
     std::span<ReadTicket> staged;
-    if (!c.draft_) {
-        if (gpu_.impl_->pleInFlight+std::min(b,ple_.slotCount())>ple_.slotCount()) gpu_.submit();
-        staged=std::span(tickets).first(std::min(b,ple_.slotCount()));
+    if (!c.draft_ && ple_.mode()!=PleMode::Zero) {
+        const auto n=std::min({b,ple_.slotCount(),uint32_t(tickets.size())});
+        if (gpu_.impl_->pleInFlight+n>ple_.slotCount()) gpu_.submit();
+        staged=std::span(tickets).first(n);
         stagePle(ple_,ids,c.history_,staged);
     }
-    auto pos=gpu_.upload(positions.empty() ? text : positions.data(),sizeof(Position)*b);
+    auto pos=gpu_.upload(positions.empty() ? text.data() : positions.data(),sizeof(Position)*b);
     auto streams=arena_.floats(b*d_.wide());
     if (journal) {
         c.baseHistory_=c.history_;
@@ -2283,7 +2969,10 @@ Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const
         // This slab is recycled only after the GPU retires the read. Remap
         // just the embedding lookup, leaving the original IDs for PLE.
         auto packed=gpu_.impl_->reserve(b*stride);
-        core_.gatherEmbeddings(ids,{packed.data<std::byte>(),packed.bytes});
+        for (uint32_t off=0;off<b;off+=64) {
+            auto n=std::min(64u,b-off);
+            core_.gatherEmbeddings(ids.subspan(off,n),{packed.data<std::byte>()+off*stride,n*stride});
+        }
         auto local=gpu_.impl_->reserve(ids.size_bytes());
         for (uint32_t i=0;i<b;++i) local.data<uint32_t>()[i]=i;
         gpu_.embedding({packed,w.embeddingCodec,b,d_.h},local,emb,b);
@@ -2299,14 +2988,15 @@ Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const
     }
     // Replace only the activations. PLE must hash the original placeholder IDs.
     if (!visual.empty()) {
-        std::array<std::span<const float>,16> spans{};
-        uint32_t occupied=0;
+        std::vector<std::span<const float>> spans(b);
+        std::vector<uint8_t> occupied(b,0);
         for (auto [row,values]:visual) {
             size_t n=values.size()/d_.h;
             check(row<b && n && n<=b-row && !(values.size()%d_.h),"visual scatter shape");
-            uint32_t mask=((1u<<n)-1)<<row;
-            check(!(occupied&mask),"overlapping visual rows");
-            occupied|=mask;
+            for (size_t i=row;i<row+n;++i) {
+                check(!occupied[i],"overlapping visual rows");
+                occupied[i]=1;
+            }
             spans[row]=values;
         }
         std::vector<float> joined;
@@ -2339,6 +3029,9 @@ Output Decoder::forward(Cache& c, std::span<const uint32_t> ids, std::span<const
         arena_.rewind(mark);
         auto a=mhc_pre_mix(w.layers.back().attention,streams,false);
         qsa_indexer_and_attn(d_.layers,a.input,pos,c,false,true);
+#ifdef Q4IOS_TESTING
+        if (test::onDraftKV) test::onDraftKV(b);
+#endif
         c.length_+=b;
         return {};
     }

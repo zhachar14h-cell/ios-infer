@@ -1,6 +1,10 @@
 #import <Foundation/Foundation.h>
 #include "q4ios/model.h"
+#include "q4ios/prefix_cache.h"
 #include "posix_io.h"
+#ifdef Q4IOS_TESTING
+#include "io_faults.h"
+#endif
 #include <mach/mach.h>
 #include <sys/resource.h>
 #if TARGET_OS_OSX
@@ -11,6 +15,7 @@
 #include <iomanip>
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 namespace q4ios {
 using detail::check;
@@ -32,7 +37,7 @@ struct Memory {
     uint64_t rss, peak, footprint, peakFootprint;
     uint64_t charge() const { return std::max(rss,footprint); }
 };
-Memory memory() {
+Memory processMemory() {
     mach_task_basic_info_data_t m{};
     mach_msg_type_number_t n=MACH_TASK_BASIC_INFO_COUNT;
     check(task_info(mach_task_self(),MACH_TASK_BASIC_INFO,reinterpret_cast<task_info_t>(&m),&n)
@@ -80,13 +85,17 @@ IoOptions budget(ModelOptions& o, const ModelFiles& files) {
         const auto ple=files.header(Role::Ple).recordStride;
         // PLE uses one 4 KiB staging window per slot and a 4096-row cache.
         const auto pleBytes=16*4096+(io.noCache ? 0 : detail::up(4096*ple,page));
-        io.otherBytes=(512ull<<20)+scratch+detail::up(d.wide()*4,page)+cache+pleBytes-io.tileBytes;
+        // The process guard is charged separately by ExpertStreamer.
+        constexpr uint64_t runtimeOverheadBytes = 256ull << 20;
+        io.otherBytes=runtimeOverheadBytes+scratch+detail::up(d.wide()*4,page)+cache+pleBytes-io.tileBytes;
         if (o.maxDepth) {
             constexpr size_t hostIds=maxShortlistIds*sizeof(uint32_t);
             const auto uploadSlab=detail::up(hostIds,2*page);
             io.otherBytes+=hostIds+2*uploadSlab;
         }
     }
+    if (!o.plePreloadRows.empty())
+        io.otherBytes+=o.plePreloadRows.size()*files.header(Role::Ple).recordStride;
     if (o.guardBytes) io.guardBytes=*o.guardBytes;
     check(io.guardBytes<=io.ramCapBytes,"guard exceeds RAM cap");
     const auto& h=files.header(Role::Routed);
@@ -107,14 +116,9 @@ struct Snapshot {
     Clock::time_point clock;
 };
 
-struct VisualDescriptor {
-    size_t tokenOffset;
-    uint32_t t,h,w;
-    uint64_t contentHash;
-    explicit VisualDescriptor(const VisualAttachment& v)
-        : tokenOffset(v.tokenOffset),t(v.t),h(v.h),w(v.w),contentHash(v.contentHash) {}
-    bool operator==(const VisualDescriptor&) const = default;
-};
+PrefixVisualRecord descriptor(const VisualAttachment& v) {
+    return {v.tokenOffset,v.t,v.h,v.w,0,v.contentHash};
+}
 
 bool validVisuals(std::span<const VisualAttachment> visuals,size_t length) {
     size_t end=0;
@@ -131,7 +135,7 @@ struct Prefix {
     int32_t ropeDelta=0;
     Position lastPosition{};
     std::vector<uint32_t> tokens;
-    std::vector<VisualDescriptor> visuals;
+    std::vector<PrefixVisualRecord> visuals;
 
     bool matches(std::span<const uint32_t> prompt,std::span<const VisualAttachment> images,bool needDraft) const {
         if (tokens.empty() || (needDraft && !hasDraft) || prompt.size()<tokens.size() ||
@@ -139,7 +143,7 @@ struct Prefix {
         size_t i=0;
         for (const auto& v:images) {
             if (v.tokenOffset>=tokens.size()) break;
-            if (i==visuals.size() || visuals[i++]!=VisualDescriptor(v)) return false;
+            if (i==visuals.size() || visuals[i++]!=descriptor(v)) return false;
         }
         return i==visuals.size();
     }
@@ -225,7 +229,19 @@ void roofline(RooflinePhase& t, const RouteStats& r, const ModelFiles& files) {
 }
 } // namespace
 
-double physicalFootprintMB() { return memory().footprint/1e6; }
+double physicalFootprintMB() { return processMemory().footprint/1e6; }
+
+RoutingHistogram RoutingHistogram::empty(const Header& h) {
+    return {h.layers,h.mtpLayers,h.experts,0,0,std::vector<uint64_t>((h.layers+h.mtpLayers)*h.experts)};
+}
+
+void RoutingHistogram::accumulate(const GpuRouteStats& counters) {
+    totalRoutes+=counters.routes;
+    totalActiveExperts+=counters.activeExperts;
+    for (uint32_t l=0;l<layers+mtpLayers;++l)
+        for (uint32_t e=0;e<experts;++e)
+            counts[l*experts+e]+=counters.frequencies[l][e];
+}
 
 std::vector<HotExpert> readHotRanking(const std::filesystem::path& path) {
     std::ifstream in(path);
@@ -275,9 +291,11 @@ struct Qwen4Model::Impl {
     PleStreamer ple;
     Kernels gpu;
     Cache target, draft;
+    uint32_t peakWrittenKvTokens=0;
     Arena arena;
     View last;
     RouteStats routes;
+    RoutingHistogram hist_;
     Prefix live;
     struct PreReplySnapshot : Prefix {
         uint32_t length=0;
@@ -285,26 +303,59 @@ struct Qwen4Model::Impl {
         View targetState, logits, winner;
         std::vector<std::byte> draftState, lastState;
     } lastPreReplySnapshot_;
+    std::unique_ptr<PrefixCacheStore> prefixStore_;
 
     Impl(const std::filesystem::path& path, ModelOptions o)
         : options(std::move(o)), files(path,options.profile), io(budget(options,files)),
           d(Dimensions::from(files.header(Role::Core))), metal{"src/shaders/qwen4_kernels.metal",options.gpuGate},
           core(files,metal), experts(files,metal,io),
-          ple(files,metal,options.ioSplit,16,options.noCache), gpu(metal),
+          ple(files,metal,options.ioSplit,16,options.noCache,options.pleMode,options.pleTopK), gpu(metal),
           target(metal,d,initialCapacity,false,options.maxDepth ? 16 : 1), draft(metal,d,initialCapacity,true,1),
-          arena(metal,scratch), last{metal.resident(detail::up(d.wide()*4,page)),0,d.wide()*4} {
+          arena(metal,scratch,true), last{metal.resident(detail::up(d.wide()*4,page)),0,d.wide()*4} {
+        if (!options.plePreloadRows.empty() || options.pleResidentOnly)
+            ple.prewarm(options.plePreloadRows,options.pleResidentOnly);
+        if (options.collectRoutingHist) hist_=RoutingHistogram::empty(files.header(Role::Core));
         options.configureRanking(experts,files,path);
         experts.setPendingBytes(0);
         if (options.profile!=Profile::Mini && !options.noCache) core.prewarmTopRows();
+        if (!options.prefixCacheDir.empty())
+            prefixStore_=std::make_unique<PrefixCacheStore>(options.prefixCacheDir,
+                prefixIdentity(),options.prefixCacheMaxBytes);
+    }
+
+    PrefixModelIdentity prefixIdentity() const {
+        return {files,d,target.narrow(),{options.moeRoute,options.pleMode,options.pleTopK,
+                                         options.pleResidentOnly,options.plePreloadRows}};
     }
 
     uint64_t extraKvBytes(uint64_t bytes) const {
         return bytes>baseKvBytes ? bytes-baseKvBytes : 0;
     }
+    Memory memory() const {
+#ifdef Q4IOS_TESTING
+        if (test::processCharge) {
+            const auto bytes=test::processCharge(experts.hotCount());
+            return {bytes,bytes,bytes,bytes};
+        }
+#endif
+        return processMemory();
+    }
+    uint64_t unfaultedKvBytes() const {
+        const auto cap=target.capacity();
+        if (options.profile==Profile::Mini || !cap || peakWrittenKvTokens>=cap) return 0;
+        const auto total=totalKvBytes(d,cap);
+        return total-uint64_t(static_cast<__int128>(total)*peakWrittenKvTokens/cap);
+    }
+    uint64_t transientReserveBytes() const {
+        if (options.profile==Profile::Mini) return 0;
+        // KV rows fault in as the context fills. Embeddings, PLE and Metal
+        // can also grow between a pool resize and the next GPU fence.
+        return std::min<uint64_t>(128ull<<20,options.ramCapBytes/64)+unfaultedKvBytes();
+    }
     uint64_t snapshotBytes(size_t tokens,size_t images,bool needDraft) const {
         return detail::up(target.snapshotBytes(),page)+detail::up((d.vocab+1)*4,page)+
                detail::up(last.bytes,page)+(needDraft ? detail::up(draft.snapshotBytes(),page) : 0)+
-               detail::up(tokens*sizeof(uint32_t)+images*sizeof(VisualDescriptor),page);
+               detail::up(tokens*sizeof(uint32_t)+images*sizeof(PrefixVisualRecord),page);
     }
     void prepareVision(uint64_t bytes=0) {
         if (!files.hasVisual()) {
@@ -354,6 +405,7 @@ struct Qwen4Model::Impl {
         if (shrink) {
             target.resizeCapacity(metal,initialCapacity);
             draft.resizeCapacity(metal,initialCapacity);
+            peakWrittenKvTokens=0;
             experts.setExtraBytes(0);
         }
     }
@@ -383,10 +435,7 @@ struct Qwen4Model::Impl {
         // still start after the saved prompt's append-only KV rows.
         live={};
     }
-    void savePrefill(std::span<const uint32_t> prompt, bool needDraft, const PromptLayout& layout,
-                     View logits, View winner) {
-        // Reuse the snapshot storage across turns. The prefill tile has
-        // already retired, so the SSM copy can use its memory headroom.
+    void prepareSnapshot(bool needDraft) {
         auto& saved=lastPreReplySnapshot_;
         saved.length=0;
         if (!saved.targetState.bytes) {
@@ -394,16 +443,24 @@ struct Qwen4Model::Impl {
             saved.targetState={metal.resident(detail::up(n,page)),0,n};
         }
         if (!saved.logits.bytes) {
-            saved.logits={metal.resident(detail::up(logits.bytes+4,page)),0,logits.bytes};
-            saved.winner={saved.logits.buffer,logits.bytes,4};
+            size_t n=d.vocab*sizeof(float);
+            saved.logits={metal.resident(detail::up(n+4,page)),0,n};
+            saved.winner={saved.logits.buffer,n,4};
         }
-        std::memcpy(saved.logits.data<void>(),logits.data<void>(),logits.bytes);
-        *saved.winner.data<uint32_t>()=*winner.data<uint32_t>();
         if (needDraft) saved.draftState.resize(draft.snapshotBytes());
         saved.lastState.resize(last.bytes);
+    }
+    void savePrefill(std::span<const uint32_t> prompt, bool needDraft, const PromptLayout& layout,
+                     View logits, View winner) {
+        // Reuse the snapshot storage across turns. The prefill tile has
+        // already retired, so the SSM copy can use its memory headroom.
+        prepareSnapshot(needDraft);
+        auto& saved=lastPreReplySnapshot_;
+        std::memcpy(saved.logits.data<void>(),logits.data<void>(),logits.bytes);
+        *saved.winner.data<uint32_t>()=*winner.data<uint32_t>();
         saved.tokens.assign(prompt.begin(),prompt.end());
         saved.visuals.clear();
-        for (const auto& v:layout.visuals) saved.visuals.emplace_back(v);
+        for (const auto& v:layout.visuals) saved.visuals.push_back(descriptor(v));
         saved.ropeDelta=layout.ropeDelta;
         saved.lastPosition=layout.positions.back();
         target.saveSnapshot({saved.targetState.data<std::byte>(),saved.targetState.bytes});
@@ -414,23 +471,75 @@ struct Qwen4Model::Impl {
         saved.length=uint32_t(prompt.size());
     }
 
+    PrefixSnapshotIO diskSnapshot() const {
+        const auto& saved=lastPreReplySnapshot_;
+        PrefixSnapshotIO io;
+        io.meta={saved.tokens,saved.visuals,saved.ropeDelta,saved.lastPosition,saved.history,
+                 *saved.winner.data<uint32_t>(),saved.hasDraft,true};
+        auto& src=io.source;
+        src.targetRecurrent={saved.targetState.data<std::byte>(),saved.targetState.bytes};
+        src.targetKv=[this,n=saved.length](const auto& visit) { target.visitKvPrefixSlices(n,visit); };
+        src.last=saved.lastState;
+        src.logits={saved.logits.data<std::byte>(),saved.logits.bytes};
+        if (saved.hasDraft) {
+            src.draftRecurrent=saved.draftState;
+            src.draftKv=[this,n=saved.length-1](const auto& visit) { draft.visitKvPrefixSlices(n,visit); };
+        }
+        return io;
+    }
+
     uint32_t tier(uint32_t needed) const {
         uint32_t capacity=initialCapacity;
         while (capacity<needed) capacity=std::min(options.capacity,capacity*2);
         return capacity;
     }
+    bool evictForHeadroom(Phase phase, size_t keep, __int128 required, const GenerationControl& control) {
+        const auto stride=files.header(Role::Routed).recordStride;
+        unsigned waits=0;
+        for (;;) {
+            const auto before=experts.hotCount();
+            // Only evict, even across the draft pinning threshold.
+            @autoreleasepool { experts.resize(phase,keep,[]{ return true; }); }
+            if (control.cancelled && control.cancelled()) return false;
+            const auto liveHot=experts.hotCount();
+            auto current=memory().charge();
+            // GPU-used slots can stay charged briefly after their last owner
+            // releases them. Wait only for a real process-cap deficit.
+            unsigned stalled=0;
+            while (liveHot<before && current+required>options.ramCapBytes && waits<8 && stalled<2) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                ++waits;
+                if (control.cancelled && control.cancelled()) return false;
+                const auto next=memory().charge();
+                stalled=next<current ? 0 : stalled+1;
+                current=next;
+            }
+            if (!liveHot || (keep<before && liveHot>=before)) break;
+            uint64_t deficit=current+required>options.ramCapBytes ? uint64_t(current+required-options.ramCapBytes) : 0;
+            if (auto avail=availableMemory(); avail && *avail<required)
+                deficit=std::max<uint64_t>(deficit,uint64_t(required-*avail));
+            if (!deficit) break;
+            const auto drop=std::max<size_t>(1,(deficit+stride-1)/stride);
+            keep=drop<liveHot ? liveHot-drop : 0;
+        }
+        return true;
+    }
     bool growContext(uint32_t capacity, const GenerationControl& control, RooflineTelemetry& t, Phase phase) {
         auto start=Clock::now();
         const auto oldKv=totalKvBytes(d,target.capacity()), newKv=totalKvBytes(d,capacity);
         const auto deltaKv=newKv-oldKv;
-        const auto peakExtra=std::max(phase==Phase::Prefill ? tile : 0,Cache::singleKeyBytes(d,target.capacity()));
+        // AGX can retain every old KV buffer until the entire new tier is
+        // resident. Leave room for decode scratch and pipeline allocations too.
+        const auto oldKey=Cache::singleKeyBytes(d,target.capacity());
+        const auto kvOverlap=options.profile==Profile::Mini ? oldKey :
+                             oldKv+std::max<uint64_t>(oldKey,16ull<<20);
+        const auto peakExtra=std::max(phase==Phase::Prefill ? tile : 0,kvOverlap);
         const auto stride=files.header(Role::Routed).recordStride;
         const auto hot=experts.hotCount();
         const auto reclaimable=uint64_t(hot)*stride;
-        const auto charge=memory().charge();
+        const auto free=static_cast<__int128>(options.ramCapBytes)-memory().charge()+reclaimable;
         const auto required=static_cast<__int128>(deltaKv)+peakExtra+io.guardBytes;
-        check(charge<=options.ramCapBytes && static_cast<__int128>(options.ramCapBytes-charge)+reclaimable>=required,
-              "Insufficient RAM cap to expand the context KV cache.");
+        check(free>=required,"Insufficient RAM cap to expand the context KV cache.");
         if (auto avail=availableMemory())
             check(static_cast<__int128>(*avail)+reclaimable>=required,
                   "Insufficient Jetsam headroom to expand the context KV cache.");
@@ -448,12 +557,8 @@ struct Qwen4Model::Impl {
         } reservation{experts,extraKvBytes(oldKv)+retained};
         experts.setExtraBytes(extraKvBytes(newKv)+retained);
         experts.setPendingBytes(deltaKv+peakExtra);
-        const auto free=static_cast<__int128>(options.ramCapBytes-charge)+reclaimable;
         const size_t keep=free>required ? std::min<__int128>(hot,(free-required)/stride) : 0;
-        // Only evict here, even if crossing the draft pinning threshold
-        // would normally refill the pool with a different set of experts.
-        experts.resize(Phase::Decode,keep,[]{ return true; });
-        if (control.cancelled && control.cancelled()) return false;
+        if (!evictForHeadroom(phase,keep,required,control)) return false;
         check(memory().charge()+required<=options.ramCapBytes,
               "Insufficient RAM after evicting experts for KV growth.");
         if (auto available=availableMemory())
@@ -461,6 +566,7 @@ struct Qwen4Model::Impl {
         try {
             target.resizeCapacity(metal,capacity);
             draft.resizeCapacity(metal,capacity);
+            peakWrittenKvTokens=target.length();
         } catch (...) {
             reservation.extra=0;
             clearSession(true);
@@ -471,26 +577,106 @@ struct Qwen4Model::Impl {
         return true;
     }
 
+    bool loadDisk(const std::filesystem::path& path, RooflineTelemetry& t, Phase phase,
+                  const PrefixCacheStore::Candidate* candidate=nullptr) {
+        auto& saved=lastPreReplySnapshot_;
+        auto prepare=[&](const PrefixSnapshotIO::Metadata& m,PrefixSnapshotIO::Targets& dst) {
+            // Generation has already preflighted the entire requested prompt.
+            // An explicit load only needs room for this file's token count.
+            if (!m.hasLogits || m.tokens.size()>options.capacity) return false;
+            const auto n=uint32_t(m.tokens.size());
+            if (n>target.capacity() && !growContext(tier(n),{},t,phase)) return false;
+            const auto bytes=snapshotBytes(n,m.visuals.size(),m.hasDraft);
+            const auto retained=saved.length ? snapshotBytes(saved.length,saved.visuals.size(),saved.hasDraft) : 0;
+            const auto needed=io.guardBytes+(bytes>retained ? bytes-retained : 0);
+            experts.setExtraBytes(extraKvBytes(totalKvBytes(d,target.capacity()))+bytes);
+            if (!evictForHeadroom(phase,experts.hotCount(),needed,{})) return false;
+            if (memory().charge()+needed>options.ramCapBytes) return false;
+            if (auto available=availableMemory(); available && *available<needed) return false;
+            live={};
+            prepareSnapshot(m.hasDraft);
+            saved.tokens.assign(m.tokens.begin(),m.tokens.end());
+            saved.visuals.assign(m.visuals.begin(),m.visuals.end());
+            saved.ropeDelta=m.ropeDelta;
+            saved.lastPosition=m.lastPosition;
+            saved.history=m.history;
+            saved.hasDraft=m.hasDraft;
+            *saved.winner.data<uint32_t>()=m.winner;
+            dst.targetRecurrent={saved.targetState.data<std::byte>(),saved.targetState.bytes};
+            dst.targetKv=[this,n](const auto& visit) { target.visitKvPrefixSlices(n,visit); };
+            dst.last=saved.lastState;
+            dst.logits={saved.logits.data<std::byte>(),saved.logits.bytes};
+            if (saved.hasDraft) {
+                dst.draftRecurrent=saved.draftState;
+                dst.draftKv=[this,n](const auto& visit) { draft.visitKvPrefixSlices(n-1,visit); };
+            }
+            return true;
+        };
+        try {
+            bool loaded=candidate ? prefixStore_->load(*candidate,prepare,t.prefixCacheReadBytes) :
+                PrefixCacheStore::loadFile(path,prefixIdentity(),prepare);
+            if (loaded) {
+                saved.length=uint32_t(saved.tokens.size());
+                reuse(&saved);
+                return true;
+            }
+        } catch (const std::exception&) {
+            // Never publish a partially restored snapshot.
+        }
+        clearSession(false);
+        experts.setExtraBytes(extraKvBytes(totalKvBytes(d,target.capacity())));
+        return false;
+    }
+
+    size_t hotCapacity(uint64_t charge, __int128 reserve) const {
+        const auto stride=files.header(Role::Routed).recordStride;
+        const auto hot=experts.hotCount();
+        const auto headroom=static_cast<__int128>(options.ramCapBytes)-charge-reserve;
+        if (headroom>=0) return hot+size_t(headroom/stride);
+        const auto drop=size_t((-headroom+stride-1)/stride);
+        return drop<hot ? hot-drop : 0;
+    }
     void resize(Phase phase, RooflineTelemetry& t, size_t maximum,
                 const std::function<bool()>& interrupt) {
         auto begin=Clock::now();
-        auto mem=memory();
-        const auto reserve=static_cast<__int128>(io.guardBytes)+(phase==Phase::Prefill ? tile : 0);
-        check(mem.charge()<options.ramCapBytes,"process already exceeds RAM cap");
-        auto free=options.ramCapBytes-mem.charge();
-        auto stride=files.header(Role::Routed).recordStride;
-        size_t cap=experts.hotCount()+free/stride;
-        size_t guard=(reserve+stride-1)/stride;
-        cap=cap>guard ? cap-guard : 0;
-        experts.resize(phase,std::min(cap,maximum),interrupt);
+        const auto reserve=static_cast<__int128>(io.guardBytes)+(phase==Phase::Prefill ? tile : 0)
+                           +transientReserveBytes();
+        const auto cap=hotCapacity(memory().charge(),reserve);
+        @autoreleasepool { experts.resize(phase,std::min(cap,maximum),interrupt); }
+        // Metal allocation overhead and page rounding are not in recordStride.
+        const auto charge=memory().charge();
+        if (charge+reserve>options.ramCapBytes && experts.hotCount())
+            evictForHeadroom(phase,hotCapacity(charge,reserve),reserve,{});
         t.resizeSeconds+=elapsed(begin);
-        sampleMemory(t);
+        sampleMemory(t,phase,true);
     }
-    Memory sampleMemory(RooflineTelemetry& t) {
+    Memory sampleMemory(RooflineTelemetry& t, Phase phase=Phase::Decode, bool allowTrim=false) {
         auto m=memory();
+        const auto hardLimit=options.ramCapBytes-io.guardBytes;
+        // Only trim at a fence, when no command still owns a hot expert.
+        if (allowTrim && experts.hotCount()) {
+            const auto softMargin=options.profile==Profile::Mini ? 0 :
+                                  std::min<uint64_t>(32ull<<20,options.ramCapBytes/256);
+            const auto trimTarget=hardLimit>softMargin ? hardLimit-softMargin : 0;
+            if (m.charge()>trimTarget) {
+                const auto start=Clock::now();
+                const auto restoreMargin=options.profile==Profile::Mini ? 0 :
+                                         std::min<uint64_t>(64ull<<20,options.ramCapBytes/128);
+                const auto reserve=static_cast<__int128>(io.guardBytes)+restoreMargin;
+                evictForHeadroom(phase,hotCapacity(m.charge(),reserve),reserve,{});
+                m=memory();
+                // A second fault during reclamation may consume the margin.
+                // Fall back to the mandatory guard if slots are still available.
+                if (restoreMargin && m.charge()>hardLimit && experts.hotCount()) {
+                    evictForHeadroom(phase,hotCapacity(m.charge(),io.guardBytes),io.guardBytes,{});
+                    m=memory();
+                }
+                t.resizeSeconds+=elapsed(start);
+            }
+        }
         t.peakRssMB=std::max(t.peakRssMB,m.peak/1e6);
         t.peakFootprintMB=std::max(t.peakFootprintMB,m.peakFootprint/1e6);
-        check(m.charge()<=options.ramCapBytes-io.guardBytes,"process footprint or RSS reached guarded RAM cap");
+        check(m.charge()<=hardLimit,"process footprint or RSS reached guarded RAM cap");
         if (auto bytes=availableMemory()) {
             t.availableMB=*bytes/1e6;
             if (t.minAvailableMB<0 || t.availableMB<t.minAvailableMB) t.minAvailableMB=t.availableMB;
@@ -504,17 +690,19 @@ struct Qwen4Model::Impl {
         gpu.resetRouteStats();
         return {experts.stats(),ple.pleStats(),diskReads(),gpu.submissions(),gpu.gpuSeconds(),gpu.stallSeconds(),Clock::now()};
     }
-    RooflinePhase finish(Snapshot start, size_t tokens, RooflineTelemetry& telemetry, Phase phase) {
+    RooflinePhase finish(Snapshot start, size_t tokens, RooflineTelemetry& telemetry, Phase phase,
+                         bool final=true) {
         RooflinePhase t;
         t.seconds=elapsed(start.clock);
         auto ioEnd=experts.stats();
         t.tokens=tokens;
         t.targetCalls=routes.targetCalls;
         t.commands=gpu.submissions()-start.commands;
-        t.hotSlots=experts.hotCount();
         auto disk=diskReads();
         t.diskReadBytes=disk>=start.disk ? disk-start.disk : 0;
-        auto mem=sampleMemory(telemetry);
+        peakWrittenKvTokens=std::max(peakWrittenKvTokens,target.length());
+        auto mem=sampleMemory(telemetry,phase,true);
+        t.hotSlots=experts.hotCount();
         t.residentMB=mem.rss/1e6;
         t.footprintMB=mem.footprint/1e6;
         t.diskGBs=t.diskReadBytes/1e9/t.seconds;
@@ -523,6 +711,10 @@ struct Qwen4Model::Impl {
         t.onTime=ioEnd.onTime-start.io.onTime;
         const auto& counters=gpu.routeStats();
         t.routes=counters.routes;
+        t.activeExperts=counters.activeExperts;
+        t.meanActiveK=t.routes ? double(t.activeExperts)/t.routes : 0.0;
+        // Progress callbacks see cumulative counters. Add each phase only once.
+        if (final && options.collectRoutingHist) hist_.accumulate(counters);
         t.entropySum=counters.entropySum;
         t.top1Sum=counters.top1Sum;
         t.demandRecords=routes.records+counters.pinnedRecords;
@@ -531,7 +723,8 @@ struct Qwen4Model::Impl {
         t.promotions=ioEnd.promotions-start.io.promotions;
         t.evictions=ioEnd.evictions-start.io.evictions;
         auto pleEnd=ple.pleStats();
-        t.ple={pleEnd.hits-start.ple.hits,pleEnd.misses-start.ple.misses,pleEnd.diskBytes-start.ple.diskBytes};
+        t.ple={pleEnd.hits-start.ple.hits,pleEnd.misses-start.ple.misses,pleEnd.diskBytes-start.ple.diskBytes,
+               pleEnd.bypassed-start.ple.bypassed};
         t.readBytes=ioEnd.readBytes-start.io.readBytes;
         auto ns=ioEnd.busyNs-start.io.busyNs;
         if (ns) t.effectiveGBs=double(t.readBytes)/ns;
@@ -540,6 +733,8 @@ struct Qwen4Model::Impl {
         if (tokens) {
             t.tokPerSec=tokens/t.seconds;
             t.coldBytesPerTok=double(t.demandRecords-t.hotRecords)*files.header(Role::Routed).recordStride/tokens;
+            t.coldFlashMBPerTok=t.coldBytesPerTok/1e6;
+            t.dramRoutedMBPerTok=double(t.demandRecords)*files.header(Role::Routed).recordStride/tokens/1e6;
             t.gpuMsPerTok=(gpu.gpuSeconds()-start.gpu)*1000/tokens;
             t.exposedIoMsPerTok=(gpu.stallSeconds()-start.stall)*1000/tokens;
             t.wallMsPerTok=t.seconds*1000/tokens;
@@ -560,6 +755,12 @@ struct Qwen4Model::Impl {
         check(validVisuals(visuals,prompt.size()),"invalid, unsorted or overlapping visual runs");
         Generation g;
         auto& t=g.telemetry;
+        t.moeTopK=options.moeRoute.topK;
+        t.moeAdaptiveMass=options.moeRoute.adaptiveMass;
+        t.moeAdaptiveMinK=options.moeRoute.adaptiveMinK;
+        t.pleMode=ple.mode();
+        t.pleTopK=ple.topK();
+        t.pleResidentBytes=ple.residentBytes();
         t.guardBytes=io.guardBytes;
         t.residentCoreBytes=core.allocatedBytes();
         t.embedCacheBytes=core.embedCacheBytes();
@@ -570,7 +771,7 @@ struct Qwen4Model::Impl {
         }
         t.depth=depth;
         t.ngramDraftDepth=sampling.ngramDraftDepth;
-        t.maxSpecColdRecords=sampling.greedy ? sampling.maxSpecColdRecords : 0;
+        t.maxSpecColdRecords=sampling.matchSeed ? 0 : sampling.maxSpecColdRecords;
         t.ioSplit=options.ioSplit;
         t.capacity=activeCap;
         t.allocatedCapacity=target.capacity();
@@ -583,7 +784,7 @@ struct Qwen4Model::Impl {
         auto cancelled=[&] { return control.cancelled && control.cancelled(); };
         bool session=control.reusePrefix;
         size_t maximum=options.hotLimit;
-        // No growth after a pressure event in this request, including when
+        // No growth after a memory pressure event in this request, including when
         // switching from the prefill tile to the larger decode pool.
         auto tune=[&](Phase phase) {
             bool warning=control.memoryWarning && control.memoryWarning();
@@ -594,6 +795,11 @@ struct Qwen4Model::Impl {
                 experts.setExtraBytes(extraKvBytes(totalKvBytes(d,target.capacity())));
             }
             if (pressure==Pressure::Normal) return;
+            if (pressure==Pressure::ThermalCritical) {
+                depth=0;
+                t.depth=0;
+                return;
+            }
             bool critical=pressure==Pressure::Critical;
             depth=critical || !depth ? 0 : depth-1;
             t.depth=depth;
@@ -605,7 +811,7 @@ struct Qwen4Model::Impl {
                 auto start=Clock::now();
                 experts.resize(phase,maximum);
                 t.resizeSeconds+=elapsed(start);
-                auto mem=sampleMemory(t);
+                auto mem=sampleMemory(t,phase,true);
                 auto& current=phase==Phase::Prefill ? t.prefill : t.decode;
                 current.footprintMB=mem.footprint/1e6;
                 current.residentMB=mem.rss/1e6;
@@ -613,7 +819,7 @@ struct Qwen4Model::Impl {
         };
         auto enter=[&](Phase phase) {
             if (control.pressure) {
-                sampleMemory(t);
+                sampleMemory(t,phase,true);
                 tune(phase);
             }
             resize(phase,t,maximum,control.interruptFill);
@@ -622,6 +828,33 @@ struct Qwen4Model::Impl {
         if (cancelled()) return g;
         const bool needDraft=session ? options.maxDepth>0 : depth>0;
         const auto* prefix=session ? match(prompt,visuals,needDraft) : nullptr;
+        const auto requested=uint32_t(prompt.size());
+        if (session && prefixStore_) {
+            const auto memLen=prefix ? prefix->tokens.size() : 0;
+            std::vector<PrefixVisualRecord> records;
+            for (const auto& v:visuals) records.push_back(descriptor(v));
+            auto candidates=prefixStore_->findCandidates(prompt,records,needDraft);
+            if (!candidates.empty() && candidates.front().tokenCount>memLen) {
+                if (requested>target.capacity() && !growContext(tier(requested),control,t,Phase::Prefill)) return g;
+                auto start=Clock::now();
+                for (const auto& c:candidates) {
+                    if (c.tokenCount<=memLen) break;
+                    if (cancelled()) return g;
+                    // A failed streaming read may already have overwritten the
+                    // old KV. loadDisk clears both prefixes before we retry.
+                    prefix=nullptr;
+                    // An exact hit skips the tile and can keep a decode-sized pool.
+                    const auto phase=c.tokenCount==requested ? Phase::Decode : Phase::Prefill;
+                    if (loadDisk(c.path,t,phase,&c)) {
+                        prefix=&lastPreReplySnapshot_;
+                        t.prefixCacheHit=true;
+                        break;
+                    }
+                }
+                t.prefixCacheLoadSeconds=elapsed(start);
+                if (cancelled()) return g;
+            }
+        }
         const size_t startPos=prefix ? prefix->tokens.size() : 0;
         const auto lastPosition=prefix ? prefix->lastPosition : Position{};
         for (const auto& v:visuals) {
@@ -630,12 +863,15 @@ struct Qwen4Model::Impl {
             check(v.embeddings.size()==size_t(v.t)*v.h*v.w*d.h,"visual embedding shape mismatch");
         }
         PromptLayout layout(visuals,startPos,prompt.size(),prefix ? prefix->ropeDelta : 0,d.h);
-        const auto requested=uint32_t(prompt.size());
         // Preflight growth before touching either prefix. For smaller
         // requests, choose the prefix first so we can discard stale rows.
         const bool growing=requested>target.capacity();
         const bool exact=startPos==prompt.size();
         auto restore=[&] {
+            if (t.prefixCacheHit) {
+                if (exact) t.prefill.seconds=t.prefixCacheLoadSeconds;
+                return;
+            }
             auto start=Clock::now();
             reuse(prefix);
             if (exact) t.prefill.seconds=elapsed(start);
@@ -651,6 +887,7 @@ struct Qwen4Model::Impl {
             try {
                 target.resizeCapacity(metal,desiredCap);
                 draft.resizeCapacity(metal,desiredCap);
+                peakWrittenKvTokens=0;
             } catch (...) {
                 clearSession(true);
                 throw;
@@ -670,8 +907,8 @@ struct Qwen4Model::Impl {
         if (exact) {
             initial=sampling.greedy ? lastPreReplySnapshot_.winner : lastPreReplySnapshot_.logits;
             t.contextTokens=prompt.size();
+            auto mem=sampleMemory(t,Phase::Decode,true);
             t.prefill.hotSlots=experts.hotCount();
-            auto mem=sampleMemory(t);
             t.prefill.footprintMB=mem.footprint/1e6;
             t.prefill.residentMB=mem.rss/1e6;
         }
@@ -693,7 +930,7 @@ struct Qwen4Model::Impl {
             arena.rewind();
             Arena work(metal,tile);
             pending.clear();
-            Decoder decoder(gpu,work,files,core,experts,ple,nullptr,&routes);
+            Decoder decoder(gpu,work,files,core,experts,ple,nullptr,&routes,options.moeRoute);
             auto start=begin(false);
             if (needDraft && startPos) {
                 // The draft ends one pair earlier than the target. Pair
@@ -703,10 +940,10 @@ struct Qwen4Model::Impl {
                 gpu.submit();
                 if (cancelled()) return g;
             }
-            for (size_t pos=startPos;pos<prompt.size();pos+=16) {
+            for (size_t pos=startPos;pos<prompt.size();pos+=defaultPrefillChunk) {
                 @autoreleasepool {
                     work.rewind();
-                    auto n=std::min<size_t>(16,prompt.size()-pos);
+                    auto n=std::min<size_t>(defaultPrefillChunk,prompt.size()-pos);
                     bool final=pos+n==prompt.size();
                     auto positions=std::span(layout.positions).subspan(pos-startPos,n);
                     auto y=decoder.prefill(target,prompt.subspan(pos,n),final,positions,layout.scatter(pos,n));
@@ -717,22 +954,37 @@ struct Qwen4Model::Impl {
                                        positions.first(pairs),layout.scatter(pos+1,pairs));
                     if (final) {
                         gpu.copy(y.streams.sub((n-1)*pitch,pitch),last);
-                        if (sampling.greedy || session) winner=gpu.argmax(y.logits,d.vocab);
-                        if (!sampling.greedy || session) {
+                        // A saved prompt can be sampled again with different
+                        // settings. Stateless top-k needs only the pairs.
+                        const bool gpuTopK=limit && sampling.usesGpuTopK();
+                        if (session || (limit && !sampling.greedy && !gpuTopK)) {
                             logits=arena.floats(d.vocab);
                             gpu.copy(y.logits,logits);
                         }
-                        initial=sampling.greedy ? winner : logits;
+                        if (gpuTopK) {
+                            initial=gpu.topkLogits(y.logits,d.vocab,sampling.topK);
+                            // The first unmasked pair is also the greedy winner.
+                            if (session) winner=initial.sub(0,sizeof(uint32_t));
+                        } else {
+                            if (sampling.greedy || session) winner=gpu.argmax(y.logits,d.vocab);
+                            initial=sampling.greedy ? winner : logits;
+                        }
                     }
                     gpu.submit();
+#ifdef Q4IOS_TESTING
+                    if (test::onPrefillChunk) test::onPrefillChunk(n,work.peakMark(),y.logits);
+#endif
                     if (control.progress || control.pressure || control.memoryWarning) {
                         t.contextTokens=pos+n;
-                        t.prefill=finish(start,pos+n-startPos,t,Phase::Prefill);
+                        t.prefill=finish(start,pos+n-startPos,t,Phase::Prefill,false);
                         tune(Phase::Prefill);
                         t.prefill.hotSlots=experts.hotCount();
                         if (control.progress) control.progress({},t);
                     }
-                    if (cancelled()) return g;
+                    if (cancelled()) {
+                        if (options.collectRoutingHist) t.prefill=finish(start,pos+n-startPos,t,Phase::Prefill);
+                        return g;
+                    }
                 }
             }
             t.prefill=finish(start,prompt.size()-startPos,t,Phase::Prefill);
@@ -742,7 +994,19 @@ struct Qwen4Model::Impl {
         draft.setRopeDelta(layout.ropeDelta);
         if (session && !exact) {
             if (cancelled()) return g;
+            // A target-only model can extend a disk prefix made with MTP.
+            // The old draft stops at the original prefix and is now stale.
+            if (!needDraft && draft.length()) draft.reset();
             savePrefill(prompt,needDraft,layout,logits,winner);
+            if (prefixStore_ && prompt.size()>=options.prefixCacheMinTokens) {
+                // The prefill commands have retired. Decode has not yet appended
+                // a single row to either the target or the one-pair-short draft.
+                check(target.length()==requested && draft.length()==(needDraft ? requested-1 : 0),
+                      "inconsistent prefill KV length");
+                auto start=Clock::now();
+                t.prefixCacheSaved=prefixStore_->save(diskSnapshot(),t.prefixCacheWriteBytes);
+                t.prefixCacheSaveSeconds=elapsed(start);
+            }
         }
         if (!limit) {
             if (session) live=lastPreReplySnapshot_;
@@ -750,15 +1014,15 @@ struct Qwen4Model::Impl {
         }
         enter(Phase::Decode);
         if (cancelled()) return g;
-        Decoder decoder(gpu,arena,files,core,experts,ple,nullptr,&routes);
+        Decoder decoder(gpu,arena,files,core,experts,ple,nullptr,&routes,options.moeRoute);
         auto start=begin(true);
         routes.prefetch=t.prefetch;
         MtpSpeculative mtp(gpu,arena,decoder,target,draft,d);
-        auto snapshot=[&](const DecodeResult& r) {
+        auto snapshot=[&](const DecodeResult& r,bool final) {
             // Initial stops and pending bonuses have no decoder input.
             t.emitted=r.tokens.size();
             t.contextTokens=prompt.size()+t.emitted;
-            t.decode=finish(start,r.steps+r.accepted,t,Phase::Decode);
+            t.decode=finish(start,r.steps+r.accepted,t,Phase::Decode,final);
             t.steps=r.steps;
             t.proposed=r.proposed;
             t.accepted=r.accepted;
@@ -783,7 +1047,7 @@ struct Qwen4Model::Impl {
         if (control.progress || control.pressure || control.memoryWarning || control.cancelled) {
             commit=[&](const DecodeResult& r,uint32_t& nextDepth) {
                 auto first=t.emitted;
-                snapshot(r);
+                snapshot(r,false);
                 tune(Phase::Decode);
                 nextDepth=depth;
                 t.decode.hotSlots=experts.hotCount();
@@ -800,7 +1064,7 @@ struct Qwen4Model::Impl {
         auto result=mtp.generate(last,initial,limit,depth,sampling,commit,session,prompt,grow);
         t.replayBytes=target.replayBytes();
         experts.discardPrefetch();
-        snapshot(result);
+        snapshot(result,true);
         g.tokens=std::move(result.tokens);
         t.allocatedCapacity=target.capacity();
         if (session && !cancelled()) {
@@ -841,8 +1105,23 @@ EncodedImage Qwen4Model::encodePatches(std::span<const float> patches,uint32_t t
     }
 }
 void Qwen4Model::resetCache() { impl_->clearSession(true); }
+bool Qwen4Model::savePrefixToDisk(const std::filesystem::path& path) const {
+    const auto& p=*impl_;
+    if (!p.lastPreReplySnapshot_.length) return false;
+    return PrefixCacheStore::saveFile(path,p.prefixIdentity(),p.diskSnapshot());
+}
+bool Qwen4Model::loadPrefixFromDisk(const std::filesystem::path& path) {
+    RooflineTelemetry telemetry;
+    return impl_->loadDisk(path,telemetry,Phase::Prefill);
+}
 uint32_t Qwen4Model::allocatedCapacity() const { return impl_->target.capacity(); }
 void Qwen4Model::releaseHotExperts() { impl_->experts.resize(Phase::Decode,0); }
+RoutingHistogram Qwen4Model::routingHistogram() const { return impl_->hist_; }
+void Qwen4Model::resetRoutingHistogram() {
+    auto& hist=impl_->hist_;
+    hist.totalRoutes=hist.totalActiveExperts=0;
+    std::fill(hist.counts.begin(),hist.counts.end(),0);
+}
 Generation Qwen4Model::generate(std::span<const uint32_t> ids, uint32_t n, uint32_t k, const Sampling& s,
                                 const GenerationControl& control) {
     return generate(ids,{},n,k,s,control);
@@ -892,7 +1171,7 @@ std::string RooflineTelemetry::json() const {
     auto pleStats=[&](PleStats p) {
         auto total=p.hits+p.misses;
         o<<",\"ple_bytes\":"<<p.diskBytes<<",\"ple_hits\":"<<p.hits<<",\"ple_misses\":"<<p.misses
-         <<",\"ple_hit_pct\":"<<(total ? 100.*p.hits/total : 0);
+         <<",\"ple_hit_pct\":"<<(total ? 100.*p.hits/total : 0)<<",\"ple_bypassed\":"<<p.bypassed;
     };
     auto phase=[&](const RooflinePhase& v) {
         o<<"{\"tokens\":"<<v.tokens<<",\"seconds\":"<<v.seconds<<",\"tok_s\":"<<v.tokPerSec
@@ -910,7 +1189,9 @@ std::string RooflineTelemetry::json() const {
          <<",\"io_stall_ms_tok\":"<<v.exposedIoMsPerTok<<",\"footprint_mb\":"<<v.footprintMB
          <<",\"gpu_ms_tok\":"<<v.gpuMsPerTok<<",\"resident_mb\":"<<v.residentMB
          <<",\"wall_ms_tok\":"<<v.wallMsPerTok<<",\"host_overhead_ms_tok\":"<<v.hostOverheadMsPerTok
-         <<",\"host_overhead_pct\":"<<v.hostOverheadPct;
+         <<",\"host_overhead_pct\":"<<v.hostOverheadPct
+         <<",\"active_experts\":"<<v.activeExperts<<",\"mean_active_k\":"<<v.meanActiveK
+         <<",\"cold_flash_mb_tok\":"<<v.coldFlashMBPerTok<<",\"dram_routed_mb_tok\":"<<v.dramRoutedMBPerTok;
         pleStats(v.ple);
         auto plan=[&](const char* name,double value) {
             o<<",\""<<name<<"\":";
@@ -928,6 +1209,9 @@ std::string RooflineTelemetry::json() const {
      <<",\"prefetch_enabled\":"<<prefetch<<",\"segmented\":"<<segmented<<",\"capacity\":"<<capacity
      <<",\"allocated_capacity\":"<<allocatedCapacity<<",\"context_tokens\":"<<contextTokens
      <<",\"reused_tokens\":"<<reusedTokens
+     <<",\"prefix_cache_hit\":"<<prefixCacheHit<<",\"prefix_cache_saved\":"<<prefixCacheSaved
+     <<",\"prefix_cache_load_seconds\":"<<prefixCacheLoadSeconds<<",\"prefix_cache_save_seconds\":"<<prefixCacheSaveSeconds
+     <<",\"prefix_cache_read_bytes\":"<<prefixCacheReadBytes<<",\"prefix_cache_write_bytes\":"<<prefixCacheWriteBytes
      <<",\"guard_bytes\":"<<guardBytes<<",\"resident_core_bytes\":"<<residentCoreBytes
      <<",\"embed_cache_bytes\":"<<embedCacheBytes<<",\"kv_bytes\":"<<kvBytes
      <<",\"ssm_slots\":"<<ssmSlots<<",\"ssm_bytes\":"<<ssmBytes<<",\"conv_bytes\":"<<convBytes
@@ -945,8 +1229,11 @@ std::string RooflineTelemetry::json() const {
      <<",\"b1_tok_s\":"<<b1TokPerSec<<",\"mtp_tok_s\":"<<mtpTokPerSec<<",\"peak_rss_mb\":"<<peakRssMB
      <<",\"peak_footprint_mb\":"<<peakFootprintMB<<",\"resize_seconds\":"<<resizeSeconds<<",\"min_os_available_mb\":";
     if (minAvailableMB<0) o<<"null"; else o<<minAvailableMB;
+    o<<",\"moe_topk\":"<<moeTopK<<",\"moe_adaptive_mass\":"<<moeAdaptiveMass
+     <<",\"moe_adaptive_min_k\":"<<moeAdaptiveMinK<<",\"ple_mode\":\""<<pleModeName(pleMode)<<"\""
+     <<",\"ple_top_k\":"<<pleTopK<<",\"ple_resident_bytes\":"<<pleResidentBytes;
     pleStats({prefill.ple.hits+decode.ple.hits,prefill.ple.misses+decode.ple.misses,
-              prefill.ple.diskBytes+decode.ple.diskBytes});
+              prefill.ple.diskBytes+decode.ple.diskBytes,prefill.ple.bypassed+decode.ple.bypassed});
     o<<",\"prefill\":"; phase(prefill);
     o<<",\"decode\":"; phase(decode);
     return o.str()+"}";

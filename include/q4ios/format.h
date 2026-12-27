@@ -19,7 +19,8 @@ inline constexpr uint32_t pleLayer = 1;  // zero based
 enum class Role : uint16_t { Core = 1, Routed = 2, Ple = 3, Visual = 4 };
 enum class Codec : uint32_t {
     Mixed = 0, FP16 = 1, I64 = 2, Q2_5 = 3, Q3_5 = 4, Q4_25 = 5,
-    PLE_I8 = 6, PLE_Q4 = 7, BF16 = 8, FP32 = 9  // FP32 only in Mini fixtures
+    PLE_I8 = 6, PLE_Q4 = 7, BF16 = 8, FP32 = 9,  // FP32 only in Mini fixtures
+    Q6_5 = 10, Q8_5 = 11
 };
 enum class Profile { V1, Mini, SyntheticSubset };
 
@@ -57,6 +58,8 @@ struct alignas(4) HotExpert {
 struct alignas(4) Q2Group { uint16_t scale, bias; uint32_t low[4]; };
 struct alignas(4) Q3Group { uint16_t scale, bias; uint32_t low[4], high[2]; };
 struct alignas(4) Q4Group { uint16_t scale, bias; uint32_t nibbles[16]; };
+struct alignas(4) Q6Group { uint16_t scale, bias; uint32_t low[8], high[4]; };
+struct alignas(4) Q8Group { uint16_t scale, bias; uint8_t codes[64]; };
 struct alignas(16) PleI8Row { uint16_t scales[8]; int8_t codes[128]; };
 struct alignas(16) PleQ4Row { uint16_t scales[8]; uint8_t nibbles[64]; };
 #pragma pack(pop)
@@ -110,6 +113,15 @@ Q4_OFFSET(HotExpert, count, 4);
 Q4_OFFSET(Q2Group, low, 4);
 Q4_OFFSET(Q3Group, high, 20);
 Q4_OFFSET(Q4Group, nibbles, 4);
+Q4_OFFSET(Q6Group, scale, 0);
+Q4_OFFSET(Q6Group, bias, 2);
+Q4_OFFSET(Q6Group, low, 4);
+Q4_OFFSET(Q6Group, high, 36);
+Q4_OFFSET(Q8Group, scale, 0);
+Q4_OFFSET(Q8Group, bias, 2);
+Q4_OFFSET(Q8Group, codes, 4);
+static_assert(sizeof(Q6Group)==52 && alignof(Q6Group)==4);
+static_assert(sizeof(Q8Group)==68 && alignof(Q8Group)==4);
 Q4_OFFSET(PleI8Row, codes, 16);
 Q4_OFFSET(PleQ4Row, nibbles, 16);
 #undef Q4_OFFSET

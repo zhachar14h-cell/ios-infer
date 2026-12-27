@@ -21,11 +21,107 @@ void normalize(Distribution& p, double sum) {
     check(sum>0 && std::isfinite(sum),"empty sampling support");
     for (auto& item:p) item.mass/=sum;
 }
+void validateSampling(size_t vocab, const Sampling& s) {
+    check(vocab && vocab<=248320 && s.topP>0 && s.topP<=1 &&
+          std::isfinite(s.minP) && s.minP>=0 && s.minP<=1 &&
+          std::isfinite(s.repetitionPenalty) && s.repetitionPenalty>0 &&
+          std::isfinite(s.presencePenalty) && (s.greedy || (s.temperature>0 && std::isfinite(s.temperature))),
+          "invalid sampling parameters");
+}
+double penalizeLogit(double v, const Sampling& s) {
+    if (s.repetitionPenalty!=1.0)
+        v=v>0 ? v/s.repetitionPenalty : v*s.repetitionPenalty;
+    return v-s.presencePenalty;
+}
+void finishDistribution(Distribution& p, const Sampling& s) {
+    auto count=s.topK ? std::min<size_t>(s.topK,p.size()) : p.size();
+    check(count,"empty sampling support");
+    std::partial_sort(p.begin(),p.begin()+count,p.end(),[](auto a,auto b) {
+        return a.mass==b.mass ? a.id<b.id : a.mass>b.mass;
+    });
+    p.resize(count);
+    const double hi=p.front().mass;
+    double sum=0;
+    for (auto& x:p) {
+        x.mass=std::exp((x.mass-hi)/s.temperature);
+        sum+=x.mass;
+    }
+    if (s.minP>0) {
+        // Masses are relative to the best token. Top-p uses only surviving mass.
+        size_t keep=1;
+        while (keep<p.size() && p[keep].mass>=s.minP) ++keep;
+        p.resize(keep);
+        sum=0;
+        for (const auto& x:p) sum+=x.mass;
+    }
+    double kept=0;
+    size_t n=0;
+    while (n<p.size() && p[n].mass>0 && (s.topP==1 || kept<s.topP*sum))
+        kept+=p[n++].mass;
+    p.resize(n);
+    normalize(p,kept);
+    std::sort(p.begin(),p.end(),[](auto a,auto b){ return a.id<b.id; });
+}
+
+// Reuse the candidate and history buffers across prompt, draft and target
+// draws. Only penalized IDs require the original logit row.
+struct Sampler {
+    const Sampling& s;
+    size_t vocab;
+    std::vector<uint32_t> seen{};
+    Distribution p{};
+
+    Distribution& fromTopUnseen(std::span<const TopKPair> unseen, std::span<const float> logits={},
+                                std::span<const uint32_t> generated={}) {
+        return mergeTopUnseen(unseen,logits,generated,vocab,[](uint32_t id) { return id; });
+    }
+    Distribution& fromTopUnseenShortlist(std::span<const TopKPair> unseen, std::span<const uint32_t> shortlist,
+                                         std::span<const float> shortlistLogits={},
+                                         std::span<const uint32_t> mappedSeenSlots={}) {
+        return mergeTopUnseen(unseen,shortlistLogits,mappedSeenSlots,shortlist.size(),
+                              [shortlist](uint32_t slot) { return shortlist[slot]; });
+    }
+    // The GPU masks and ranks row indices. Convert to vocabulary IDs before
+    // tie-breaking, top-P sampling and matching the proposal against the target.
+    Distribution& mergeTopUnseen(std::span<const TopKPair> unseen, std::span<const float> logits,
+                                 std::span<const uint32_t> history, size_t rows, const auto& vocabId) {
+        validateSampling(vocab,s);
+        check(s.usesGpuTopK() && unseen.size()==s.topK,"invalid top-k reduction");
+        seen.clear();
+        if (s.hasPenalty() && !history.empty()) {
+            seen.assign(history.begin(),history.end());
+            std::sort(seen.begin(),seen.end());
+            seen.erase(std::unique(seen.begin(),seen.end()),seen.end());
+        }
+        // Any omitted unseen ID already loses to k other unseen IDs,
+        // regardless of the sign or magnitude of the penalty.
+        p.clear();
+        if (p.capacity()<s.topK+seen.size())
+            p.reserve(std::max(s.topK+seen.size(),2*p.capacity()));
+        for (auto [slot,logit]:unseen) {
+            check(slot!=UINT32_MAX,"nonfinite target or draft logits");
+            if (slot<rows) {
+                check(std::isfinite(logit),"nonfinite target or draft logits");
+                p.push_back({vocabId(slot),double(logit)});
+            }
+        }
+        for (auto slot:seen) {
+            check(slot<logits.size() && slot<rows,"history ID out of range");
+            double v=penalizeLogit(logits[slot],s);
+            check(std::isfinite(v),"nonfinite target or draft logits");
+            p.push_back({vocabId(slot),v});
+        }
+        finishDistribution(p,s);
+        return p;
+    }
+};
 double uniform(std::mt19937_64& rng) { return double(rng()>>11)*0x1p-53; }
 
 bool repeatingSuffix(std::span<const uint32_t> tokens) {
-    for (size_t p=1;p<=128;++p) {
-        size_t n=std::max<size_t>(96,3*p);
+    // Keep the 96-token floor for short loops. Three repeated paragraphs
+    // can be a legitimate structured derivation, so require four copies.
+    for (size_t p=1;p<=256;++p) {
+        size_t n=std::max<size_t>(96,4*p);
         if (tokens.size()<n) break;
         auto suffix=tokens.last(n);
         if (std::equal(suffix.begin()+p,suffix.end(),suffix.begin())) return true;
@@ -56,6 +152,17 @@ void draftSuffix(std::span<const uint32_t> prompt, std::span<const uint32_t> gen
 } // namespace
 
 #ifdef Q4IOS_TESTING
+bool test::repeatingSuffix(std::span<const uint32_t> tokens) {
+    return q4ios::repeatingSuffix(tokens);
+}
+
+Distribution distributionFromTopUnseen(std::span<const TopKPair> unseen, std::span<const float> logits,
+                                       const Sampling& s, std::span<const uint32_t> generated) {
+    Sampler sampler{s,logits.size()};
+    sampler.fromTopUnseen(unseen,logits,generated);
+    return std::move(sampler.p);
+}
+
 std::vector<uint32_t> test::suffixDraft(std::span<const uint32_t> prompt, std::span<const uint32_t> generated,
                                         uint32_t count, uint32_t depth, uint32_t stop) {
     std::vector<uint32_t> inputs{generated.back()};
@@ -66,11 +173,9 @@ std::vector<uint32_t> test::suffixDraft(std::span<const uint32_t> prompt, std::s
 
 Distribution distribution(std::span<const float> logits, const Sampling& s,
                           std::span<const uint32_t> generated) {
-    check(!logits.empty() && logits.size()<=248320 && s.topP>0 && s.topP<=1 &&
-          std::isfinite(s.presencePenalty) && (s.greedy || (s.temperature>0 && std::isfinite(s.temperature))),
-          "invalid sampling parameters");
+    validateSampling(logits.size(),s);
     std::vector<uint8_t> seen;
-    if (s.presencePenalty && !generated.empty()) {
+    if (s.hasPenalty() && !generated.empty()) {
         seen.resize(logits.size());
         for (auto id:generated) {
             check(id<seen.size(),"history ID out of range");
@@ -78,7 +183,7 @@ Distribution distribution(std::span<const float> logits, const Sampling& s,
         }
     }
     auto value=[&](uint32_t id) {
-        return double(logits[id])-(!seen.empty() && seen[id] ? s.presencePenalty : 0.);
+        return !seen.empty() && seen[id] ? penalizeLogit(logits[id],s) : double(logits[id]);
     };
     if (s.greedy) {
         double best=-INFINITY;
@@ -97,24 +202,7 @@ Distribution distribution(std::span<const float> logits, const Sampling& s,
         check(std::isfinite(v),"nonfinite target or draft logits");
         p.push_back({i,v});
     }
-    auto count=s.topK ? std::min<size_t>(s.topK,p.size()) : p.size();
-    std::partial_sort(p.begin(),p.begin()+count,p.end(),[](auto a,auto b) {
-        return a.mass==b.mass ? a.id<b.id : a.mass>b.mass;
-    });
-    p.resize(count);
-    const double hi=p.front().mass;
-    double sum=0;
-    for (auto& x:p) {
-        x.mass=std::exp((x.mass-hi)/s.temperature);
-        sum+=x.mass;
-    }
-    double kept=0;
-    size_t n=0;
-    while (n<p.size() && p[n].mass>0 && (s.topP==1 || kept<s.topP*sum))
-        kept+=p[n++].mass;
-    p.resize(n);
-    normalize(p,kept);
-    std::sort(p.begin(),p.end(),[](auto a,auto b){ return a.id<b.id; });
+    finishDistribution(p,s);
     return p;
 }
 
@@ -127,11 +215,12 @@ uint32_t draw(const Distribution& p, double u) {
     return p.back().id; // FP64 normalization roundoff
 }
 
-Decision rejectSample(const Distribution& p, const Distribution& q, uint32_t y, double u, double v) {
+static Decision rejectWithScratch(const Distribution& p, const Distribution& q, uint32_t y,
+                                  double u, double v, Distribution& residual) {
     double qy=mass(q,y);
     check(qy>0 && u>=0 && u<1,"proposal outside draft support or invalid uniform");
     if (u<mass(p,y)/qy) return {true,y};
-    Distribution residual;
+    residual.clear();
     double total=0;
     auto j=q.begin();
     for (auto x:p) {
@@ -148,6 +237,11 @@ Decision rejectSample(const Distribution& p, const Distribution& q, uint32_t y, 
     return {false,draw(residual,v)};
 }
 
+Decision rejectSample(const Distribution& p, const Distribution& q, uint32_t y, double u, double v) {
+    Distribution residual;
+    return rejectWithScratch(p,q,y,u,v,residual);
+}
+
 MtpSpeculative::MtpSpeculative(Kernels& gpu, Arena& arena, Decoder& decoder, Cache& target,
                                Cache& draft, Dimensions d)
     : gpu_(gpu),arena_(arena),decoder_(decoder),target_(target),draft_(draft),d_(d) {}
@@ -156,8 +250,11 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
                                       uint32_t depth, const Sampling& s, const Commit& commit,
                                       bool syncFinalState, std::span<const uint32_t> prompt, const Grow& grow) {
     size_t pitch=d_.wide()*4;
-    bool reduced=s.greedy && initial.bytes==sizeof(uint32_t);
-    check(depth<=16 && last.bytes==pitch && (reduced || initial.bytes==d_.vocab*4) && target_.length(),
+    const bool gpuTopK=s.usesGpuTopK();
+    const bool reduced=s.greedy && initial.bytes==sizeof(uint32_t);
+    const bool full=initial.bytes==d_.vocab*sizeof(float);
+    const bool pairs=gpuTopK && initial.bytes==s.topK*sizeof(TopKPair);
+    check(depth<=16 && last.bytes==pitch && (reduced || full || pairs) && target_.length(),
           "invalid prompt state or MTP depth");
     check(s.ngramDraftDepth<16,"N-gram draft exceeds target verification width");
     auto ensure=[&](uint32_t count) {
@@ -176,19 +273,45 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
 #ifdef Q4IOS_TESTING
     base=test::shortlistBase;
 #endif
+    constexpr uint32_t cjkCount=6144;
+    constexpr auto& controls=Tokenizer::chatControls;
+    static_assert(16384+cjkCount+controls.size()<=maxShortlistIds);
+    const bool multilingual=d_.vocab>Tokenizer::thinkEnd && base==16384;
     std::vector<uint32_t> shortlistIds;
     View deviceShortlist;
-    auto remember=[&](uint32_t id) {
-        if (shortlistIds.empty() || id<base || shortlistIds.size()>=maxShortlistIds) return;
-        if (std::find(shortlistIds.begin()+base,shortlistIds.end(),id)==shortlistIds.end())
-            shortlistIds.push_back(id);
-    };
-    if (depth && s.greedy && !s.presencePenalty && d_.vocab>base) {
+    const bool penalized=s.hasPenalty();
+    if (depth && d_.vocab>base && ((s.greedy && !penalized) || (gpuTopK && !s.matchSeed))) {
         shortlistIds.reserve(maxShortlistIds);
         shortlistIds.resize(base);
         std::iota(shortlistIds.begin(),shortlistIds.end(),0u);
-        for (auto id:prompt) remember(id);
+        if (multilingual) {
+            shortlistIds.resize(base+cjkCount);
+            std::iota(shortlistIds.begin()+base,shortlistIds.end(),Tokenizer::cjkStart);
+            shortlistIds.insert(shortlistIds.end(),controls.begin(),controls.end());
+        }
     }
+    const auto staticCount=shortlistIds.size();
+    std::vector<int32_t> shortlistSlot;
+    std::vector<uint32_t> mappedSeen;
+    if (!s.greedy && staticCount && penalized) {
+        shortlistSlot.assign(d_.vocab,-1);
+        for (uint32_t slot=0;slot<staticCount;++slot) shortlistSlot[shortlistIds[slot]]=int32_t(slot);
+        mappedSeen.reserve(std::min(limit,1024u));
+    }
+    auto remember=[&](uint32_t id) {
+        if (!staticCount || id<base || shortlistIds.size()>=maxShortlistIds) return;
+        check(id<d_.vocab,"token outside vocabulary");
+        if (!shortlistSlot.empty()) {
+            if (shortlistSlot[id]>=0) return;
+        } else {
+            if (multilingual && ((id>=Tokenizer::cjkStart && id<Tokenizer::cjkStart+cjkCount) ||
+                                 std::find(controls.begin(),controls.end(),id)!=controls.end())) return;
+            if (std::find(shortlistIds.begin()+staticCount,shortlistIds.end(),id)!=shortlistIds.end()) return;
+        }
+        shortlistIds.push_back(id);
+        if (!shortlistSlot.empty()) shortlistSlot[id]=int32_t(shortlistIds.size()-1);
+    };
+    if (staticCount) for (auto id:prompt) remember(id);
     bool inThinking=false;
     for (auto id:prompt)
         if (id==Tokenizer::thinkStart || id==Tokenizer::thinkEnd) inThinking=id==Tokenizer::thinkStart;
@@ -222,37 +345,74 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
     std::mt19937_64 targetRng(s.seed), draftRng(s.seed^0x514d4f45), acceptRng(s.seed^0x41434350);
     std::vector<double> draws(limit);
     for (auto& u:draws) u=uniform(targetRng);
-    check(s.topP>0 && s.topP<=1 && std::isfinite(s.presencePenalty),"invalid sampling parameters");
-    uint32_t pending=reduced ? *initial.data<uint32_t>() :
-        draw(distribution({initial.data(),d_.vocab},s,{}),draws[0]);
+    validateSampling(d_.vocab,s);
+    Sampler sampler{s,d_.vocab};
+    uint32_t pending;
+    if (reduced) pending=*initial.data<uint32_t>();
+    else if (gpuTopK) {
+        // Preallocate for typical replies. Longer histories grow on demand
+        // so a large token limit alone cannot allocate a full logit row.
+        auto history=penalized ? std::min(limit,1024u) : 0u;
+        sampler.seen.reserve(history);
+        sampler.p.reserve(s.topK+history);
+        // Fresh prefill already encoded the reduction. Cached prompts and
+        // direct callers can still supply the original full row.
+        if (full) {
+            initial=gpu_.topkLogits(initial,d_.vocab,s.topK);
+            gpu_.submit();
+        }
+        sampler.fromTopUnseen({initial.data<TopKPair>(),s.topK});
+        pending=draw(sampler.p,draws[0]);
+    } else pending=draw(distribution({initial.data(),d_.vocab},s,{}),draws[0]);
     check(pending<d_.vocab,"nonfinite prompt logits");
 
     auto reduce=[&](View logits,std::span<const uint32_t> suffix={}) {
-        if (!s.greedy) return View{};
-        return s.presencePenalty ? gpu_.argmax(logits,d_.vocab,out.tokens,suffix) :
-                                   gpu_.argmax(logits,d_.vocab);
+        if (s.greedy)
+            return penalized ? gpu_.argmax(logits,d_.vocab,out.tokens,suffix) :
+                               gpu_.argmax(logits,d_.vocab);
+        if (gpuTopK)
+            return penalized ? gpu_.topkLogits(logits,d_.vocab,s.topK,out.tokens,suffix) :
+                               gpu_.topkLogits(logits,d_.vocab,s.topK);
+        return View{};
     };
-    auto probabilities=[&](View logits,View winners,size_t row) -> Distribution {
+    auto probabilities=[&](View logits,View winners,size_t row) -> Distribution& {
         auto values=logits.data()+row*d_.vocab;
-        if (!s.greedy) return distribution({values,d_.vocab},s,out.tokens);
+        if (!s.greedy) {
+            if (gpuTopK)
+                sampler.fromTopUnseen({winners.data<TopKPair>()+row*s.topK,s.topK},
+                                      {values,d_.vocab},out.tokens);
+            else sampler.p=distribution({values,d_.vocab},s,out.tokens);
+            return sampler.p;
+        }
         auto id=winners.data<uint32_t>()[row];
         check(id<=d_.vocab,"nonfinite target or draft logits");
         // Compare just the generated IDs against the best unseen token.
-        // Retain FP64 subtraction and exact tie order for arbitrary penalties.
-        if (s.presencePenalty) {
+        // Retain FP64 arithmetic and exact tie order for arbitrary penalties.
+        if (penalized) {
             double best=id==d_.vocab ? -INFINITY : values[id];
             for (auto seen:out.tokens) {
-                double v=double(values[seen])-s.presencePenalty;
+                double v=penalizeLogit(values[seen],s);
+                check(std::isfinite(v),"nonfinite penalized logit");
                 if (v>best || (v==best && seen<id)) { best=v; id=seen; }
             }
         }
         check(id<d_.vocab,"empty greedy support");
-        return {{id,1}};
+        sampler.p={{id,1}};
+        return sampler.p;
     };
     const auto suffixDepth=s.greedy ? s.ngramDraftDepth : 0;
     // Pressure can disable proposals without invalidating an existing draft.
     const bool maintainDraft=depth!=0;
     constexpr uint32_t maxProposals=15; // row zero belongs to the pending seed
+    std::array<Distribution,maxProposals> draftProbabilities;
+    Distribution residual;
+    if (gpuTopK && !s.matchSeed && depth) {
+        residual.reserve(s.topK);
+        for (uint32_t i=0;i<std::min({depth,maxProposals,limit-1});++i)
+            draftProbabilities[i].reserve(s.topK);
+    }
+    std::vector<uint32_t> inputs;
+    inputs.reserve(maxProposals+1);
     double emaAccept=.75;
     uint32_t suffixBackoff=0;
     out.tokens.reserve(limit);
@@ -269,8 +429,7 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
                 if ((!start || done) && !publish()) break;
                 if (done) break;
             }
-            std::vector<uint32_t> inputs{pending};
-            std::vector<Distribution> draftProbabilities;
+            inputs.assign(1,pending);
             const bool canDraft=!forced && closing.empty();
             if (canDraft && suffixDepth) {
                 const auto count=suffixBackoff ? std::min(3u,suffixDepth) : suffixDepth;
@@ -293,7 +452,7 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
                 const uint32_t shortlistCount=uint32_t(shortlistIds.size());
                 if (deviceShortlist.bytes!=4*shortlistCount)
                     deviceShortlist=gpu_.upload(shortlistIds.data(),4*shortlistCount);
-                bool chain=proposals>1 && s.greedy && !s.presencePenalty;
+                bool chain=proposals>1 && s.greedy && !penalized;
 #ifdef Q4IOS_TESTING
                 if (test::forceDraft) chain=false;
 #endif
@@ -309,9 +468,18 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
                     auto draft=chain && j
                         ? decoder_.mtpFromDeviceId(draft_,devIds[j-1],features,chainValid,j,deviceShortlist)
                         : decoder_.mtp(draft_,{&inputs.back(),1},features,{},{},deviceShortlist);
-                    auto winners=shortlistCount
-                        ? gpu_.argmaxShortlist(draft.logits,deviceShortlist,shortlistCount)
-                        : reduce(draft.logits);
+                    View winners;
+                    if (!shortlistCount) winners=reduce(draft.logits);
+                    else if (s.greedy) winners=gpu_.argmaxShortlist(draft.logits,deviceShortlist,shortlistCount);
+                    else {
+                        mappedSeen.clear();
+                        if (penalized && !out.tokens.empty()) {
+                            for (auto gid:out.tokens)
+                                if (int32_t slot=shortlistSlot[gid];slot>=0) mappedSeen.push_back(uint32_t(slot));
+                        }
+                        winners=mappedSeen.empty() ? gpu_.topkLogits(draft.logits,shortlistCount,s.topK) :
+                                                    gpu_.topkLogits(draft.logits,shortlistCount,s.topK,mappedSeen);
+                    }
                     features=draft.streams;
                     // The seed used the verified previous feature. Only later
                     // draft rows depend on speculative features.
@@ -321,7 +489,10 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
                         continue;
                     }
                     gpu_.submit();
-                    auto q=probabilities(draft.logits,winners,0);
+                    auto& q=shortlistCount && !s.greedy
+                        ? sampler.fromTopUnseenShortlist({winners.data<TopKPair>(),s.topK},shortlistIds,
+                                                         {draft.logits.data(),shortlistCount},mappedSeen)
+                        : probabilities(draft.logits,winners,0);
                     double u=s.matchSeed ? draws[out.tokens.size()] : uniform(draftRng);
                     auto id=draw(q,u);
 #ifdef Q4IOS_TESTING
@@ -333,7 +504,12 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
 #endif
                     inputs.push_back(id);
                     out.tokens.push_back(id); // tentative history for the next q
-                    if (!s.greedy && !s.matchSeed) draftProbabilities.push_back(std::move(q));
+                    if (!s.greedy && !s.matchSeed) {
+                        // Save only the normalized support for rejection.
+                        // Reuse the larger seen-merge buffer on the next row.
+                        if (gpuTopK) draftProbabilities[j]=q;
+                        else draftProbabilities[j]=std::move(q);
+                    }
                     if (stop(id)) break;
                 }
                 if (chain) {
@@ -356,7 +532,7 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
             if (suffix && !ensure(inputs.size())) break;
             arena_.rewind();
             const bool verify=inputs.size()>1;
-            SpecBudget budget{s.greedy ? s.maxSpecColdRecords : 0};
+            SpecBudget budget{s.matchSeed ? 0 : s.maxSpecColdRecords};
             auto y=decoder_.target(target_,inputs,{},verify,{},&budget);
             const auto verified=std::span(inputs).first(y.verifiedCount);
             auto winners=reduce(y.logits,verified.subspan(1));
@@ -375,18 +551,25 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
             // At row j the generated history ends at inputs[j]. Neither a
             // rejected proposal nor an unverified suffix enters the penalty.
             for (size_t j=0;j<verified.size() && closing.empty() && out.tokens.size()<limit;++j) {
-                auto p=probabilities(y.logits,winners,j);
+                const auto& p=probabilities(y.logits,winners,j);
                 auto u=draws[out.tokens.size()];
-                if (j+1==verified.size()) {
+                if (j+1==inputs.size()) {
                     pending=draw(p,u);
                     break;
                 }
-                auto id=verified[j+1];
+                auto id=inputs[j+1];
                 Decision decision;
                 if (s.greedy || s.matchSeed) {
                     auto choice=draw(p,u);
                     decision={choice==id,choice};
-                } else decision=rejectSample(p,draftProbabilities[j],id,uniform(acceptRng),u);
+                } else decision=rejectWithScratch(p,draftProbabilities[j],id,uniform(acceptRng),u,residual);
+                // A cold cut depends on the proposed ID. Redrawing from p only
+                // on cuts would bias sampling. Use the same p/q decision, but
+                // leave this token pending because its target row was not run.
+                if (j+1==verified.size()) {
+                    pending=decision.token;
+                    break;
+                }
                 if (!decision.accept) {
                     pending=decision.token;
                     ++out.rejected;
@@ -396,6 +579,13 @@ DecodeResult MtpSpeculative::generate(View last, View initial, uint32_t limit,
                 ++kept;
                 append(id);
                 if (stop(id)) break;
+            }
+            // The CPU fallback can retain a full vocabulary per proposal.
+            // Release those buffers before cache growth or a depth reduction.
+            if (!s.greedy && !gpuTopK) {
+                sampler.p=Distribution{};
+                draftProbabilities={};
+                residual=Distribution{};
             }
             if (suffix) out.ngramAccepted+=kept-1;
             if (adapt && mtp && verified.size()>1)

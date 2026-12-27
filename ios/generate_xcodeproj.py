@@ -11,7 +11,7 @@ NAME = 'Qwen4iOS'
 PROJECT = IOS / (NAME + '.xcodeproj')
 APP = NAME + 'App/'
 ENGINE = ['format.cpp', 'io_streamer.cpp', 'metal_context.mm', 'kernels.mm',
-          'model.mm', 'mtp_speculative.mm', 'tokenizer.mm', 'vision.mm']
+          'model.mm', 'prefix_cache.cpp', 'mtp_speculative.mm', 'tokenizer.mm', 'vision.mm']
 SHADER = '../src/shaders/qwen4_kernels.metal'
 VISION_SHADER = '../src/shaders/qwen4_vision.metal'
 # Metal 4 is compiled at runtime on supported GPUs. Keep it out of the iOS 18 library.

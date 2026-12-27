@@ -12,7 +12,9 @@ PAGE, BUDGET, CONTEXT = 16384, 7_200_000_000, 8192
 FORMATS = {2: (64, 20, 60), 3: (64, 28, 84), 4: (128, 68, 102)}
 MIXED_Q4 = 'mixed_q4'
 Q4_DOWN_BF16_UP = 'q4_down_bf16_up'
-MIXED_CORES = (MIXED_Q4, Q4_DOWN_BF16_UP)
+Q8_SENS_Q6_BULK = 'q8_sens_q6_bulk'
+Q6, Q8 = 10, 11
+MIXED_CORES = (MIXED_Q4, Q4_DOWN_BF16_UP, Q8_SENS_Q6_BULK)
 CORE_MODES = {'q2_5': 2, 'q3_5': 3, 'q4_25': 4, **{mode: mode for mode in MIXED_CORES}}
 EXPERTS = 41 * 256
 DRAM, SLOW, FAST = 115.2e9, 2.2e9, 3.25e9
@@ -133,6 +135,10 @@ def encoding(name, precision, mini=False):
     if name in {PLE+k for k in HASH_NAMES}:
         return 'I64', I64, 1, 8
     if 'hyper_connection' in name:
+        if precision == Q8_SENS_Q6_BULK:
+            if name.endswith('.input_mix_weight_down.weight'):
+                return 'HC mix', Q8, 64, 68
+            return 'HC', BF16, 1, 2
         if (precision in MIXED_CORES and not mini and is_hc_mix(name)
                 and (precision == MIXED_Q4 or name.endswith('.input_mix_weight_down.weight'))):
             return 'HC mix', 5, *FORMATS[4][:2]
@@ -140,10 +146,15 @@ def encoding(name, precision, mini=False):
     if len(dims) != 2 or any(x in name for x in ('.mlp.gate.', '.shared_expert_gate.',
                                                 '.in_proj_a.', '.in_proj_b.')):
         return 'BF16', BF16, 1, 2
+    kind = 'vocab' if name in ('lm_head.weight', BASE+'embed_tokens.weight') else 'matrices'
+    if precision == Q8_SENS_Q6_BULK:
+        if name == 'lm_head.weight' or name.endswith(('.linear_attn.in_proj_qkv.weight',
+                                                     '.linear_attn.in_proj_z.weight')):
+            return kind, Q6, 64, 52
+        return kind, Q8, 64, 68
     if precision in MIXED_CORES:
         precision = 3 if name == BASE+'embed_tokens.weight' else 4
     group, size, _ = FORMATS[precision]
-    kind = 'vocab' if name in ('lm_head.weight', BASE+'embed_tokens.weight') else 'matrices'
     return kind, precision+1, group, size
 
 
@@ -497,6 +508,9 @@ def main():
         assert bf16 == 478 and resident == 1525809152
     elif precision == Q4_DOWN_BF16_UP:
         assert bf16 == 562 and resident == 1784545280
+    elif precision == Q8_SENS_Q6_BULK:
+        assert resident == 2936127488
+        assert Counter(encoding(k, precision)[1] for k in sizes) == {I64: 3, BF16: 562, Q6: 61, Q8: 297}
     print(f'PASS 923 directory entries, 133 offset and 30 direct norms, {bf16} BF16 records')
     print('target, draft, KV rebase core reads', core_reads(sizes))
     sample = [-1., -.5, .5, 1.]*15 + [0., 0., 0., 6.]

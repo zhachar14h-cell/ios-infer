@@ -1,4 +1,5 @@
 #include "q4ios/io_streamer.h"
+#include "q4ios/tokenizer.h"
 #include "posix_io.h"
 #include "transfer.h"
 #ifdef Q4IOS_TESTING
@@ -8,6 +9,8 @@
 #if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
 #include <os/proc.h>
 #endif
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -21,9 +24,10 @@ namespace q4ios {
 using namespace detail;
 std::size_t detail::rowBytes(Codec c, std::size_t n) {
     switch (c) {
-        case Codec::Q2_5: case Codec::Q3_5:
+        case Codec::Q2_5: case Codec::Q3_5: case Codec::Q6_5: case Codec::Q8_5:
             check(n%64==0, "incomplete affine group");
-            return (n/64)*(c==Codec::Q2_5 ? 20 : 28);
+            return (n/64)*(c==Codec::Q2_5 ? sizeof(Q2Group) : c==Codec::Q3_5 ? sizeof(Q3Group) :
+                           c==Codec::Q6_5 ? sizeof(Q6Group) : sizeof(Q8Group));
         case Codec::Q4_25:
             check(n==64 || n%128==0, "incomplete Q4 group");
             return ((n+127)/128)*68;
@@ -45,6 +49,12 @@ namespace {
 using Read = std::shared_ptr<Transfer>;
 using Job = std::function<void(int)>;
 constexpr unsigned maxWorkers = 8;
+
+Fd openStreamReader(const ModelFiles& files, Role role, bool noCache) {
+    Fd fd(files.openReader(role, noCache));
+    if (role == Role::Ple && fcntl(fd.value, F_RDAHEAD, 0) < 0) ioError("F_RDAHEAD");
+    return fd;
+}
 
 // A descriptor per thread, with distinct urgent and prediction queues. Drain
 // both on shutdown, including jobs with an already submitted GPU consumer.
@@ -85,8 +95,9 @@ public:
     Workers(const ModelFiles& files, Role role, unsigned count, bool noCache = false) {
         check(count >= 1 && count <= maxWorkers, "io_split must be 1..8");
         try {
-            for (unsigned i = 0; i < count; ++i)
-                threads_.emplace_back(&Workers::run, this, Fd(files.openReader(role, noCache)));
+            for (unsigned i = 0; i < count; ++i) {
+                threads_.emplace_back(&Workers::run, this, openStreamReader(files, role, noCache));
+            }
         } catch (...) {
             stop();
             throw;
@@ -264,8 +275,9 @@ std::shared_ptr<void> gpuLease(const std::shared_ptr<T>& owner) {
         if (!--owner->readers) owner->readers.notify_all();
     }};
 }
-constexpr uint32_t embedRows = 4096;
-constexpr uint32_t hashSize = 2*embedRows, hashMask = hashSize-1;
+constexpr uint32_t embedRows = 24576;
+constexpr uint32_t hashSize = 65536, hashMask = hashSize - 1;
+static_assert(std::has_single_bit(hashSize) && hashSize >= 2 * embedRows);
 
 struct CoreLayout {
     const ModelFiles& files;
@@ -462,11 +474,27 @@ void ResidentCoreLoader::prewarmTopRows(uint32_t count) const {
     const auto n = std::min<uint32_t>({count,embedRows,uint32_t(e.entry.dims[0])});
     if (!n) return;
     if (e.ids[0] == UINT32_MAX && e.hand == 0) {
-        preadAll(e.fd.value,e.data.contents(),size_t(n)*e.entry.rowBytes,e.entry.offset);
-        for (uint32_t id = 0; id < n; ++id) {
-            e.ids[id] = id;
-            e.referenced[id] = false;
-            e.table[e.find(id)] = {id,id};
+        constexpr uint32_t baseRows = 18432, cjkRows = 6139;
+        constexpr uint32_t controlSlot = baseRows + cjkRows;
+        static_assert(controlSlot + Tokenizer::chatControls.size() == embedRows);
+        const bool multilingual = n == embedRows && e.entry.dims[0] > Tokenizer::thinkEnd;
+        const auto firstRows = multilingual ? baseRows : n;
+        const size_t stride = e.entry.rowBytes;
+        auto* dst = static_cast<std::byte*>(e.data.contents());
+        preadAll(e.fd.value,dst,firstRows*stride,e.entry.offset);
+        if (multilingual) {
+            preadAll(e.fd.value,dst+baseRows*stride,cjkRows*stride,e.entry.offset+Tokenizer::cjkStart*stride);
+            for (size_t i = 0; i < Tokenizer::chatControls.size(); ++i)
+                preadAll(e.fd.value,dst+(controlSlot+i)*stride,stride,e.entry.offset+Tokenizer::chatControls[i]*stride);
+            // Only publish IDs once all seven reads have succeeded.
+            std::iota(e.ids.begin()+baseRows,e.ids.begin()+controlSlot,Tokenizer::cjkStart);
+            std::copy(Tokenizer::chatControls.begin(),Tokenizer::chatControls.end(),e.ids.begin()+controlSlot);
+        }
+        std::iota(e.ids.begin(),e.ids.begin()+firstRows,0u);
+        for (uint32_t slot = 0; slot < n; ++slot) {
+            const auto id = e.ids[slot];
+            e.referenced[slot] = false;
+            e.table[e.find(id)] = {id,slot};
         }
         e.hand = n % embedRows;
         return;
@@ -520,6 +548,7 @@ struct ExpertStreamer::Impl {
     IoStats counters{};
     ReadMeter meter;
     bool allowPrediction = true;
+    bool allowClock = true, clockFrozen = false;
     Workers workers;
 
     Impl(const ModelFiles& f, const MetalContext& m, IoOptions opt)
@@ -571,13 +600,16 @@ struct ExpertStreamer::Impl {
         hot[k].reset();
         recency[k] = Recency::Cold;
     }
+    bool clockActive() const { return allowClock && !clockFrozen; }
     void consider(const Read& read, uint32_t k) {
+        if (!clockActive()) return;
         if ((!clock.empty() || !vacant.empty()) && k < h.recordCount-h.experts)
             ring.consider(read, k);
     }
     void retire() {
+        // Always scan the ring so a completed candidate can release its slot.
         ring.retire([&](uint32_t k, MetalBuffer& buffer) {
-            if (hot[k] || (clock.empty() && vacant.empty())) return;
+            if (!clockActive() || hot[k] || (clock.empty() && vacant.empty())) return;
             if (vacant.empty() && recency[k] == Recency::Cold) {
                 recency[k] = Recency::Seen;
                 return;
@@ -592,7 +624,7 @@ struct ExpertStreamer::Impl {
                 vacant.pop_back();
                 clock.push_back(k);
             } else {
-                auto victim = clockVictim();
+                auto victim = clockVictim(k/h.experts);
                 if (!victim) return;
                 read->buffer = hot[*victim]->buffer;
                 evict(*victim);
@@ -614,22 +646,38 @@ struct ExpertStreamer::Impl {
         std::lock_guard hold(read->fence->commit);
         return read->fence->complete();
     }
-    uint32_t* clockVictim() {
-        for (size_t i = 0; i < 2*clock.size(); ++i) {
-            if (hand >= clock.size()) hand = 0;
-            auto& k = clock[hand++];
-            if (recency[k] == Recency::Referenced) {
-                recency[k] = Recency::Admitted;
-                continue;
+    uint32_t* clockVictim(uint32_t promoteLayer) {
+        const size_t n = clock.size();
+        if (!n) return nullptr;
+        const size_t targetLayers = layers.size() > 1 ? layers.size()-1 : 1;
+        const size_t guard = targetLayers/2;
+        auto imminent = [&](uint32_t k) {
+            const uint32_t vl = k/h.experts;
+            if (!guard || promoteLayer >= targetLayers || vl >= targetLayers) return false;
+            const size_t dist = (vl+targetLayers-promoteLayer)%targetLayers;
+            return dist >= 1 && dist <= guard;
+        };
+        // A split command buffer can still hold the next layer. Prefer the
+        // far half of the cycle and only spend a second chance on an eligible slot.
+        for (int pass = 0; pass < (guard ? 2 : 1); ++pass) {
+            for (size_t i = 0; i < 2*n; ++i) {
+                if (hand >= n) hand = 0;
+                auto& k = clock[hand++];
+                if (pass == 0 && imminent(k)) continue;
+                if (!idle(k)) continue;
+                if (recency[k] == Recency::Referenced) {
+                    recency[k] = Recency::Admitted;
+                    continue;
+                }
+                return &k;
             }
-            if (idle(k)) return &k;
         }
         return nullptr;
     }
     void recordHit(uint32_t k) {
         if (hot[k]) {
             ++counters.pinnedHits;
-            if (recency[k] == Recency::Admitted || recency[k] == Recency::Referenced) {
+            if (clockActive() && (recency[k] == Recency::Admitted || recency[k] == Recency::Referenced)) {
                 recency[k] = Recency::Referenced;
                 ++counters.dynamicHits;
             }
@@ -831,6 +879,15 @@ void ExpertStreamer::setExtraBytes(uint64_t bytes) {
     std::lock_guard lock(impl_->lock);
     impl_->options.extraBytes = bytes;
 }
+void ExpertStreamer::setClockFrozen(bool frozen) {
+    std::lock_guard lock(impl_->lock);
+    if (impl_->clockFrozen && !frozen) impl_->retire();
+    impl_->clockFrozen = frozen;
+}
+bool ExpertStreamer::clockFrozen() const {
+    std::lock_guard lock(impl_->lock);
+    return impl_->clockFrozen;
+}
 unsigned ExpertStreamer::slotCount() const { return impl_->options.slots; }
 void ExpertStreamer::setSharedExpert(uint32_t layer, View gate, View up, View down) {
     auto& p = *impl_;
@@ -865,7 +922,8 @@ HotLayerSnapshot ExpertStreamer::snapshotLayer(uint32_t layer) {
     std::lock_guard lock(p.lock);
     const auto& l = p.layers.at(layer);
     p.retire();
-    return {l->table,l->resources,l->resources.size() == p.h.experts+l->shared,gpuLease(l)};
+    return {l->table,l->resources,l->resources.size() == p.h.experts+l->shared,
+            l->resources.size() > l->shared,gpuLease(l)};
 }
 void ExpertStreamer::recordHotHits(uint32_t layer, std::span<const uint32_t> hotIds) {
     auto& p = *impl_;
@@ -882,7 +940,7 @@ std::vector<ReadTicket> ExpertStreamer::pinnedLayer(uint32_t layer) const {
         if (!hot) return {};
         result.push_back(ReadTicket(hot));
     }
-    for (unsigned i = 0; i < p.h.experts; ++i) {
+    if (p.clockActive()) for (unsigned i = 0; i < p.h.experts; ++i) {
         auto& state = p.recency[layer*p.h.experts+i];
         if (state == Impl::Recency::Admitted) state = Impl::Recency::Referenced;
     }
@@ -913,9 +971,11 @@ std::size_t ExpertStreamer::resize(Phase phase, std::size_t maximum,
 
 void ExpertStreamer::Impl::resize(Phase phase, std::size_t maximum,
                                   const std::function<bool()>& interrupt) {
+    // Settle completed reads under the old phase's admission policy.
+    if (phase == Phase::Prefill || !allowClock) retire();
     struct Restore {
         Impl& p;
-        bool prediction;
+        bool prediction, clock;
         ~Restore() {
             // Inspect the actual prefix. A rejected shrink can leave the
             // previous target-only pool (and its caller-held entries) intact.
@@ -925,9 +985,11 @@ void ExpertStreamer::Impl::resize(Phase phase, std::size_t maximum,
                 p.pinned.clear();
             }
             p.allowPrediction = prediction;
+            p.allowClock = clock;
         }
-    } restore{*this, allowPrediction};
+    } restore{*this, allowPrediction, allowClock};
     allowPrediction = false;
+    allowClock = false;
     discard();
     const auto limits = budget();
     auto target = std::min(maximum, phase == Phase::Decode ? limits.decode : limits.prefill);
@@ -1008,9 +1070,25 @@ void ExpertStreamer::Impl::resize(Phase phase, std::size_t maximum,
         for (size_t i = 0; i < count; ++i) vacant.push_back(metal.staging(h.recordStride));
     }
     restore.prediction = phase == Phase::Decode;
+    restore.clock = phase == Phase::Decode;
+}
+
+const char* pleModeName(PleMode mode) {
+    switch (mode) {
+        case PleMode::Full: return "full";
+        case PleMode::Zero: return "zero";
+        case PleMode::CacheOnly: return "cache-only";
+        case PleMode::TopFreqK: return "top-freq-k";
+    }
+    throw std::invalid_argument("invalid PLE mode");
 }
 
 namespace {
+void zeroPleRow(std::byte* dst, Codec codec, uint32_t stride) {
+    std::memset(dst, 0, stride);
+    if (codec == Codec::PLE_Q4) std::fill(dst+16, dst+stride, std::byte{0x88});
+}
+
 struct PleCache {
     static constexpr unsigned ways = 64, sets = 4096/ways;
     std::array<std::array<uint32_t, ways>, sets> tags;
@@ -1039,11 +1117,35 @@ struct PleMiss {
     uint32_t row;
     std::byte* out;
 };
+struct PleBatch {
+    std::vector<PleMiss> misses;
+    std::vector<Read> pending;
+    std::atomic<size_t> remaining;
+    std::atomic<uint64_t> bytes{0};
+    std::mutex errorLock;
+    std::exception_ptr error;
+
+    PleBatch(std::vector<PleMiss> misses, std::vector<Read> pending, size_t shards)
+        : misses(std::move(misses)), pending(std::move(pending)), remaining(shards) {}
+
+    void recordError(std::exception_ptr e) {
+        std::lock_guard hold(errorLock);
+        if (!error && e) error = std::move(e);
+    }
+};
 } // namespace
 
 struct PleStreamer::Impl {
+    ModelFiles files;
     Header h;
     uint32_t eos, slots;
+    const unsigned split;
+    const PleMode mode;
+    const uint32_t topK;
+    const bool noCache;
+    bool residentOnly = false;
+    std::unordered_map<uint32_t, uint32_t> residentIndex;
+    std::vector<std::byte> residentData;
     std::array<uint64_t, 3> multipliers;
     PleRows sizes, offsets;
     std::mutex ringLock, cacheLock;
@@ -1052,11 +1154,14 @@ struct PleStreamer::Impl {
     PleStats stats{};
     Workers workers;
 
-    Impl(const ModelFiles& files, const MetalContext& metal, unsigned split, unsigned count, bool noCache)
-        : h(files.header(Role::Ple)), eos(h.vocab == 512 ? 510 : 248044), slots(count),
+    Impl(const ModelFiles& files, const MetalContext& metal, unsigned split, unsigned count, bool noCache,
+         PleMode mode, uint32_t topK)
+        : files(files), h(files.header(Role::Ple)), eos(h.vocab == 512 ? 510 : 248044), slots(count),
+          split(split), mode(mode), topK(topK), noCache(noCache),
           ring(metal, count, 16*h.recordStride, true),
           cache(noCache ? nullptr : std::make_unique<PleCache>(h.recordStride)),
           workers(files, Role::Ple, split, noCache) {
+        check(mode != PleMode::TopFreqK || topK > 0, "PLE top-k must be positive");
         Fd fd(files.openReader(Role::Core));
         auto load = [&](auto& arr, std::string suffix) {
             auto& entry = files.find("model.language_model.layers.1.ple.ple_embedding."+suffix);
@@ -1075,15 +1180,12 @@ struct PleStreamer::Impl {
         check(end == (h.vocab == 512 ? 4806 : 160003086), "invalid PLE extent");
     }
 
-    void fetch(int fd, std::vector<PleMiss>& misses, std::span<const Read> pending) {
-        std::exception_ptr error;
+    void fetchShard(int fd, PleBatch& batch, size_t begin, size_t end) {
         uint64_t bytes = 0;
         const auto stride = h.recordStride;
         try {
-            if (cache) std::sort(misses.begin(), misses.end(),
-                                 [](auto a, auto b) { return a.row < b.row; });
-            for (size_t i = 0; i < misses.size(); ++i) {
-                auto [row, out] = misses[i];
+            for (size_t i = begin; i < end; ++i) {
+                auto [row, out] = batch.misses[i];
                 auto offset = h.headerBytes+uint64_t(row)*stride;
                 if (!cache) {
                     std::array<std::byte, 256> window;
@@ -1091,30 +1193,80 @@ struct PleStreamer::Impl {
                     preadAll(fd, window.data(), length, offset & ~127ull);
                     std::memcpy(out, window.data()+(offset&127), stride);
                     bytes += length;
-                } else if (i && row == misses[i-1].row) {
-                    std::memcpy(out, misses[i-1].out, stride);
+                } else if (i > begin && row == batch.misses[i-1].row) {
+                    std::memcpy(out, batch.misses[i-1].out, stride);
                 } else {
                     preadAll(fd, out, stride, offset);
                     bytes += stride;
                 }
             }
         } catch (...) {
-            error = std::current_exception();
+            batch.recordError(std::current_exception());
         }
+        batch.bytes.fetch_add(bytes, std::memory_order_relaxed);
+        if (batch.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) finishBatch(batch);
+    }
+
+    void finishBatch(PleBatch& batch) {
+        // The final decrement acquires every shard's writes, including any submit error.
+        const auto error = batch.error;
+        const auto bytes = batch.bytes.load(std::memory_order_relaxed);
         {
             std::lock_guard hold(cacheLock);
             stats.diskBytes += bytes;
-            if (cache && !error)
-                for (auto [row, out] : misses) cache->insert(row, out);
+            if (cache && !error) {
+                for (size_t i = 0; i < batch.misses.size(); ++i) {
+                    auto [row, out] = batch.misses[i];
+                    if (!i || row != batch.misses[i-1].row) cache->insert(row, out);
+                }
+            }
         }
-        for (const auto& read : pending) read->publish(error);
+        for (const auto& read : batch.pending) read->publish(error);
     }
 };
 
-PleStreamer::PleStreamer(const ModelFiles& f, const MetalContext& m, unsigned split, unsigned slots, bool noCache)
-    : impl_(std::make_unique<Impl>(f, m, split, slots, noCache)) {}
+PleStreamer::PleStreamer(const ModelFiles& f, const MetalContext& m, unsigned split, unsigned slots, bool noCache,
+                         PleMode mode, uint32_t topK)
+    : impl_(std::make_unique<Impl>(f, m, split, slots, noCache, mode, topK)) {}
 unsigned PleStreamer::slotCount() const { return impl_->slots; }
 PleStreamer::~PleStreamer() = default;
+PleMode PleStreamer::mode() const { return impl_->mode; }
+uint32_t PleStreamer::topK() const { return impl_->topK; }
+uint64_t PleStreamer::residentBytes() const {
+    std::lock_guard hold(impl_->cacheLock);
+    return impl_->residentData.size();
+}
+
+void PleStreamer::prewarm(std::span<const uint32_t> rowIds, bool residentOnly) {
+    auto& p = *impl_;
+    const auto stride = p.h.recordStride;
+    std::unordered_map<uint32_t, uint32_t> index;
+    for (auto row : rowIds)
+        if (row < p.h.recordCount) index.try_emplace(row, uint32_t(index.size()));
+    std::vector<std::byte> data(index.size()*stride);
+    if (!index.empty()) {
+        auto fd = openStreamReader(p.files, Role::Ple, p.noCache);
+        // Slots follow first occurrence, preserving read order even for sorted preload lists.
+        size_t next = 0;
+        for (auto row : rowIds) {
+            if (row >= p.h.recordCount || index.at(row) != next) continue;
+            preadAll(fd.value, data.data()+next*stride, stride, p.h.headerBytes+uint64_t(row)*stride);
+            ++next;
+        }
+    }
+    std::lock_guard hold(p.cacheLock);
+    p.residentIndex = std::move(index);
+    p.residentData = std::move(data);
+    p.residentOnly = residentOnly;
+    if (p.cache && p.residentIndex.size() <= PleCache::sets*PleCache::ways)
+        for (auto [row, slot] : p.residentIndex)
+            p.cache->insert(row, p.residentData.data()+size_t(slot)*stride);
+}
+
+void PleStreamer::recordBypass(uint64_t rows) {
+    std::lock_guard hold(impl_->cacheLock);
+    impl_->stats.bypassed += rows;
+}
 
 PleRows PleStreamer::rows(uint32_t token, uint32_t previous, uint32_t older) const {
     const auto& p = *impl_;
@@ -1128,7 +1280,10 @@ PleRows PleStreamer::rows(uint32_t token, uint32_t previous, uint32_t older) con
     return result;
 }
 ReadTicket PleStreamer::tokenEntry(uint32_t token, uint32_t previous, uint32_t older) {
-    return gather(rows(token, previous, older));
+    auto ids = rows(token, previous, older);
+    ReadTicket ticket;
+    lookup({&ids, 1}, {&ticket, 1}, {&token, 1});
+    return ticket;
 }
 ReadTicket PleStreamer::gather(const PleRows& rows) {
     ReadTicket ticket;
@@ -1139,9 +1294,11 @@ PleStats PleStreamer::pleStats() const {
     std::lock_guard hold(impl_->cacheLock);
     return impl_->stats;
 }
-void PleStreamer::lookup(std::span<const PleRows> rows, std::span<ReadTicket> out) {
+void PleStreamer::lookup(std::span<const PleRows> rows, std::span<ReadTicket> out,
+                         std::span<const uint32_t> tokens) {
     auto& p = *impl_;
     check(rows.size() == out.size() && rows.size() <= p.slots, "PLE batch exceeds slot count");
+    check(tokens.empty() || tokens.size() == rows.size(), "PLE token count mismatch");
     for (const auto& ids : rows)
         for (auto row : ids) check(row < p.h.recordCount, "PLE row out of range");
     std::fill(out.begin(), out.end(), ReadTicket{});
@@ -1158,10 +1315,22 @@ void PleStreamer::lookup(std::span<const PleRows> rows, std::span<ReadTicket> ou
             }
         }
     }
+    const auto stride = p.h.recordStride;
+    if (p.mode == PleMode::Zero) {
+        for (auto& ticket : out) {
+            auto& read = ticket.transfer_;
+            auto dst = static_cast<std::byte*>(read->buffer.contents())+read->offset;
+            for (unsigned j = 0; j < 16; ++j) zeroPleRow(dst+j*stride, p.h.codec, stride);
+            read->publish();
+        }
+        recordBypass(rows.size()*16);
+        return;
+    }
     std::vector<PleMiss> misses;
     std::vector<Read> pending;
-    {
-        std::lock_guard hold(p.cacheLock);
+    // Select the fast path under the same lock that publishes prewarmed rows.
+    std::unique_lock hold(p.cacheLock);
+    if (p.mode == PleMode::Full && p.residentIndex.empty() && !p.residentOnly) {
         for (size_t i = 0; i < rows.size(); ++i) {
             auto& read = out[i].transfer_;
             auto dst = static_cast<std::byte*>(read->buffer.contents())+read->offset;
@@ -1183,15 +1352,73 @@ void PleStreamer::lookup(std::span<const PleRows> rows, std::span<ReadTicket> ou
         }
         p.stats.hits += rows.size()*16-misses.size();
         p.stats.misses += misses.size();
+    } else {
+        uint64_t hits = 0, bypassed = 0;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            auto& read = out[i].transfer_;
+            auto dst = static_cast<std::byte*>(read->buffer.contents())+read->offset;
+            const bool allowed = p.mode != PleMode::TopFreqK || tokens.empty() || tokens[i] < p.topK;
+            const auto before = misses.size();
+            for (uint32_t row : rows[i]) {
+                const std::byte* hit = nullptr;
+                if (allowed) {
+                    auto it = p.residentIndex.find(row);
+                    if (it != p.residentIndex.end()) hit = p.residentData.data()+size_t(it->second)*stride;
+                    else if (p.cache) hit = p.cache->find(row);
+                }
+                if (hit) {
+                    std::memcpy(dst, hit, stride);
+                    ++hits;
+                } else if (!allowed || p.mode == PleMode::CacheOnly || p.residentOnly) {
+                    zeroPleRow(dst, p.h.codec, stride);
+                    ++bypassed;
+                } else {
+                    if (misses.empty()) {
+                        misses.reserve(rows.size()*16);
+                        pending.reserve(rows.size());
+                    }
+                    misses.push_back({row, dst});
+                }
+                dst += stride;
+            }
+            if (before == misses.size()) read->publish();
+            else pending.push_back(read);
+        }
+        p.stats.hits += hits;
+        p.stats.misses += misses.size();
+        p.stats.bypassed += bypassed;
     }
+    hold.unlock();
     if (misses.empty()) return;
+    // Split cached reads by distinct row so duplicates never cross a shard boundary.
+    std::vector<size_t> groupStarts;
+    size_t total = misses.size();
+    if (p.cache) {
+        std::sort(misses.begin(), misses.end(), [](auto a, auto b) { return a.row < b.row; });
+        groupStarts.reserve(misses.size()+1);
+        for (size_t i = 0; i < misses.size(); ++i)
+            if (!i || misses[i].row != misses[i-1].row) groupStarts.push_back(i);
+        groupStarts.push_back(misses.size());
+        total = groupStarts.size()-1;
+    }
+    const size_t shards = (p.split <= 1 || total < 8) ? 1 : std::min<size_t>(p.split, total/4);
+    auto boundary = [&](size_t s) {
+        const size_t i = s*total/shards;
+        return p.cache ? groupStarts[i] : i;
+    };
+    auto batch = std::make_shared<PleBatch>(std::move(misses), std::move(pending), shards);
+    size_t submitted = 0;
     try {
-        p.workers.submit([&p, misses=std::move(misses), pending=std::move(pending)](int fd) mutable {
-            p.fetch(fd, misses, pending);
-        });
+        for (; submitted < shards; ++submitted) {
+            const size_t begin = boundary(submitted), end = boundary(submitted+1);
+            p.workers.submit([&p, batch, begin, end](int fd) { p.fetchShard(fd, *batch, begin, end); });
+        }
     } catch (...) {
-        for (auto& t : out)
-            if (!t.ready()) t.transfer_->publish(std::current_exception());
+        batch->recordError(std::current_exception());
+        // Submitted jobs still own their output slots and must finish before publication.
+        const size_t unsubmitted = shards-submitted;
+        if (batch->remaining.fetch_sub(unsubmitted, std::memory_order_acq_rel) == unsubmitted)
+            p.finishBatch(*batch);
     }
 }
 } // namespace q4ios

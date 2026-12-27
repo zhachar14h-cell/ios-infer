@@ -10,7 +10,10 @@
 #include "io_faults.h"
 #endif
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <unordered_map>
@@ -396,6 +399,258 @@ NSURL *exportBenchmark(NSURL *documents,const Engine& engine,Q4TelemetrySnapshot
     auto url=[folder URLByAppendingPathComponent:name];
     return [data writeToURL:url options:NSDataWritingAtomic error:error] ? url : nil;
 }
+
+Sampling chatSampling(std::string_view effort,uint64_t seed,uint32_t reserve=0) {
+    bool thinking=effort!="off";
+    Sampling s;
+    s.greedy=false;
+    s.temperature=thinking ? 1.0 : 0.7;
+    s.topP=thinking ? 0.95 : 0.80;
+    s.topK=20;
+    s.presencePenalty=thinking ? 0.0 : 1.5;
+    s.ngramDraftDepth=3;
+    s.seed=seed;
+    s.thinkingAnswerReserve=reserve;
+    s.breakThinkingLoops=thinking;
+    return s;
+}
+
+struct BenchmarkTurn {
+    NSString *identifier, *label;
+    std::string_view effort;
+    const char *prompt;
+    uint64_t seed;
+    uint32_t maxTokens, reserve;
+    Sampling sampling=chatSampling(effort,seed,reserve);
+    RooflineTelemetry telemetry{};
+    uint64_t promptTokens=0, thinkingTokens=0, answerTokens=0;
+    double ttftMs=0, wallMs=0;
+    NSString *outputHash=nil, *preview=nil;
+};
+using BenchmarkTurns=std::array<BenchmarkTurn,4>;
+
+BenchmarkTurns chatBenchmarkTurns() {
+    return {{
+        {@"en_tech_code",@"Turn 1/4 · EN Tech & Code","off",
+         "We are building an offline iOS Metal inference app for a 35B sparse MoE transformer "
+         "(256 routed experts per layer, top-8 active) under a strict 6,000 MB memory budget with a "
+         "512 MiB Jetsam safety guard. Resident core weights stay in unified memory while cold routed "
+         "experts stream from NVMe flash via positional pread into a CLOCK hot cache. Explain the two "
+         "main latency bottlenecks during prefill and speculative B=3 decode, and write a compact C++20 "
+         "helper struct that tracks sliding-window hot-cache hit rate.",
+         202601,64,0},
+        {@"zh_multiturn_reuse",@"Turn 2/4 · ZH Follow-up (Prefix Reuse)","off",
+         "基于上面的架构分析，如果用户在手机上进行多轮中英文混合技术对话，请用中文总结三条最关键的工程优化原则，"
+         "分别说明前缀 KV 与状态缓存复用、多语种高频词嵌入缓存以及后台异步预取各自解决什么问题。",
+         202602,64,0},
+        {@"bilingual_thinking_switch",@"Turn 3/4 · Bilingual Reasoning (Low)","low",
+         "继续定量核算一下：假设模型共 40 层 MoE、每层激活 8 个路由专家，单个专家量化后占 320 KB。"
+         "当解码阶段热专家命中率从 74.3% 提升到 76.3% 且有效闪存读取带宽为 4.5 GB/s 时，"
+         "请先推理计算每生成一个 token 减少的闪存字节数与理论 I/O 耗时，再给出结论。",
+         202603,96,32},
+        {@"thinking_multiturn_reuse",@"Turn 4/4 · Reasoning Follow-up (Prefix Reuse)","low",
+         "如果在此基础上开启 B=3 投机采样，平均每步验证通过 1.4 个草稿 token，"
+         "请简短推算单步摊销后的每 token Metal 命令提交开销会发生什么变化。",
+         202604,64,24}
+    }};
+}
+
+NSString *tokenDigest(std::span<const uint32_t> tokens) {
+    // All supported Apple targets store uint32_t in the report's little-endian order.
+    static_assert(std::endian::native==std::endian::little);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(tokens.data(),CC_LONG(tokens.size_bytes()),digest);
+    auto hex=[NSMutableString stringWithCapacity:2*sizeof(digest)];
+    for (auto byte:digest) [hex appendFormat:@"%02x",byte];
+    return hex;
+}
+
+NSString *outputPreview(std::string_view bytes) {
+    NSString *value=text(bytes);
+    NSUInteger end=0;
+    for (unsigned i=0;i<120 && end<value.length;++i)
+        end=NSMaxRange([value rangeOfComposedCharacterSequenceAtIndex:end]);
+    return [value substringToIndex:end];
+}
+
+ChatTurn recordReply(BenchmarkTurn& turn,const Generation& result,const Tokenizer& tokenizer) {
+    turn.telemetry=result.telemetry;
+    turn.outputHash=tokenDigest(result.tokens);
+    ChatTurn reply{turn.prompt,{},{},{}};
+    std::string pending;
+    bool inThinking=turn.effort!="off";
+    for (auto token:result.tokens) {
+        if (inThinking && token==Tokenizer::thinkEnd) {
+            inThinking=false;
+            pending.clear();
+            continue;
+        }
+        ++(inThinking ? turn.thinkingTokens : turn.answerTokens);
+        (inThinking ? reply.reasoning : reply.assistant)+=tokenizer.decodePiece(token,pending);
+    }
+    turn.preview=outputPreview(reply.assistant.empty() ? reply.reasoning : reply.assistant);
+    return reply;
+}
+
+RooflinePhase aggregatePhase(const BenchmarkTurns& turns,RooflinePhase RooflineTelemetry::*phase) {
+    RooflinePhase p;
+    double busySeconds=0, serialSec=0, adjustedSec=0;
+    bool hasPlan=phase==&RooflineTelemetry::decode;
+    for (const auto& turn:turns) {
+        const auto& v=turn.telemetry.*phase;
+        p.tokens+=v.tokens;
+        p.seconds+=v.seconds;
+        p.targetCalls+=v.targetCalls;
+        p.commands+=v.commands;
+        p.diskReadBytes+=v.diskReadBytes;
+        p.routes+=v.routes;
+        p.entropySum+=v.entropySum;
+        p.top1Sum+=v.top1Sum;
+        p.predictions+=v.predictions;
+        p.useful+=v.useful;
+        p.onTime+=v.onTime;
+        p.readBytes+=v.readBytes;
+        p.demandRecords+=v.demandRecords;
+        p.hotRecords+=v.hotRecords;
+        p.dynamicHits+=v.dynamicHits;
+        p.promotions+=v.promotions;
+        p.evictions+=v.evictions;
+        p.ple.hits+=v.ple.hits;
+        p.ple.misses+=v.ple.misses;
+        p.ple.diskBytes+=v.ple.diskBytes;
+        p.hotSlots=v.hotSlots;
+        p.footprintMB=v.footprintMB;
+        p.residentMB=v.residentMB;
+
+        // Recover total work and time before recomputing rates across unequal turns.
+        p.coldBytesPerTok+=v.tokens*v.coldBytesPerTok;
+        p.gpuMsPerTok+=v.tokens*v.gpuMsPerTok;
+        p.exposedIoMsPerTok+=v.tokens*v.exposedIoMsPerTok;
+        if (v.effectiveGBs>0) busySeconds+=v.readBytes/1e9/v.effectiveGBs;
+        if (hasPlan && v.tokens) {
+            hasPlan=v.serialTokPerSec>0 && v.adjustedTokPerSec>0;
+            if (hasPlan) {
+                serialSec+=v.tokens/v.serialTokPerSec;
+                adjustedSec+=v.tokens/v.adjustedTokPerSec;
+            }
+        }
+    }
+    p.tokPerSec=p.tokens && p.seconds>0 ? p.tokens/p.seconds : 0;
+    p.diskGBs=p.seconds>0 ? p.diskReadBytes/1e9/p.seconds : 0;
+    p.effectiveGBs=busySeconds>0 ? p.readBytes/1e9/busySeconds : 0;
+    p.prefetchPct=p.predictions ? 100.0*p.useful/p.predictions : 0;
+    p.hotPct=p.demandRecords ? 100.0*p.hotRecords/p.demandRecords : 0;
+    if (p.tokens) {
+        p.coldBytesPerTok/=p.tokens;
+        p.gpuMsPerTok/=p.tokens;
+        p.exposedIoMsPerTok/=p.tokens;
+        p.wallMsPerTok=p.seconds*1000.0/p.tokens;
+    }
+    p.hostOverheadMsPerTok=p.wallMsPerTok-p.gpuMsPerTok-p.exposedIoMsPerTok;
+    p.hostOverheadPct=p.wallMsPerTok>0 ? 100.0*p.hostOverheadMsPerTok/p.wallMsPerTok : 0;
+    if (hasPlan && serialSec>0 && adjustedSec>0 && p.seconds>0) {
+        p.serialTokPerSec=p.tokens/serialSec;
+        p.adjustedTokPerSec=p.tokens/adjustedSec;
+        p.serialPct=100.0*serialSec/p.seconds;
+        p.adjustedPct=100.0*adjustedSec/p.seconds;
+    }
+    return p;
+}
+
+RooflineTelemetry aggregateChat(const BenchmarkTurns& turns) {
+    // Keep the final configuration, buffer sizes and headroom sample.
+    auto agg=turns.back().telemetry;
+    agg.prefill=aggregatePhase(turns,&RooflineTelemetry::prefill);
+    agg.decode=aggregatePhase(turns,&RooflineTelemetry::decode);
+    for (size_t i=0;i+1<turns.size();++i) {
+        const auto& t=turns[i].telemetry;
+        agg.contextTokens=std::max(agg.contextTokens,t.contextTokens);
+        agg.reusedTokens+=t.reusedTokens;
+        agg.emitted+=t.emitted;
+        agg.steps+=t.steps;
+        agg.proposed+=t.proposed;
+        agg.accepted+=t.accepted;
+        agg.rejected+=t.rejected;
+        agg.verified+=t.verified;
+        agg.rebased+=t.rebased;
+        agg.ngramProposed+=t.ngramProposed;
+        agg.ngramAccepted+=t.ngramAccepted;
+        agg.truncatedRounds+=t.truncatedRounds;
+        agg.truncatedRows+=t.truncatedRows;
+        agg.specColdRecords+=t.specColdRecords;
+        agg.specColdSaved+=t.specColdSaved;
+        agg.shortlistHeads+=t.shortlistHeads;
+        agg.shortlistRows+=t.shortlistRows;
+        agg.resizeSeconds+=t.resizeSeconds;
+        agg.peakRssMB=std::max(agg.peakRssMB,t.peakRssMB);
+        agg.peakFootprintMB=std::max(agg.peakFootprintMB,t.peakFootprintMB);
+        if (t.minAvailableMB>=0 && (agg.minAvailableMB<0 || t.minAvailableMB<agg.minAvailableMB))
+            agg.minAvailableMB=t.minAvailableMB;
+    }
+    agg.meanAccepted=agg.steps ? double(agg.accepted)/agg.steps : 0;
+    agg.meanProgress=1.0+agg.meanAccepted;
+    agg.b1TokPerSec=agg.mtpTokPerSec=0;
+    (agg.proposed || agg.depth ? agg.mtpTokPerSec : agg.b1TokPerSec)=agg.decode.tokPerSec;
+    return agg;
+}
+
+NSMutableDictionary *telemetryFields(const RooflineTelemetry& stats,NSError **error) {
+    auto json=stats.json();
+    auto data=[NSData dataWithBytes:json.data() length:json.size()];
+    return [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:error];
+}
+
+NSURL *exportChatBenchmark(NSURL *documents,const Engine& engine,Q4TelemetrySnapshot *snapshot,
+                           const BenchmarkTurns& turns,NSError **error) {
+    auto fields=telemetryFields(engine.stats,error);
+    if (!fields) return nil;
+    auto rows=[NSMutableArray arrayWithCapacity:turns.size()];
+    double totalWallSeconds=0;
+    for (const auto& turn:turns) {
+        const auto& t=turn.telemetry;
+        auto telemetry=telemetryFields(t,error);
+        if (!telemetry) return nil;
+        const auto& s=turn.sampling;
+        auto sampling=@{@"greedy":@(s.greedy), @"temperature":@(s.temperature), @"top_p":@(s.topP),
+                        @"top_k":@(s.topK), @"presence_penalty":@(s.presencePenalty), @"seed":@(s.seed),
+                        @"ngram_draft_depth":@(s.ngramDraftDepth), @"max_tokens":@(turn.maxTokens),
+                        @"thinking_answer_reserve":@(s.thinkingAnswerReserve),
+                        @"break_thinking_loops":@(s.breakThinkingLoops)};
+        [rows addObject:@{@"id":turn.identifier, @"label":turn.label, @"effort":text(turn.effort),
+                          @"sampling":sampling, @"prompt_tokens":@(turn.promptTokens),
+                          @"new_prefill_tokens":@(t.prefill.tokens), @"reused_tokens":@(t.reusedTokens),
+                          @"emitted_tokens":@(t.emitted), @"thinking_tokens":@(turn.thinkingTokens),
+                          @"answer_tokens":@(turn.answerTokens), @"ttft_ms":@(turn.ttftMs),
+                          @"wall_ms":@(turn.wallMs), @"output_sha256":turn.outputHash,
+                          @"output_preview":turn.preview, @"telemetry":telemetry}];
+        totalWallSeconds+=turn.wallMs/1000.0;
+    }
+    auto clock=[NSISO8601DateFormatter new];
+    clock.formatOptions=NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+    auto stamp=[clock stringFromDate:NSDate.date];
+    fields[@"benchmark"]=@"chat-realistic-v1";
+    fields[@"timestamp"]=stamp;
+    fields[@"generation_uuid"]=engine.generation;
+    fields[@"thermal_state"]=snapshot.thermalState;
+    fields[@"os_proc_available_memory_mb"]=snapshot.availableMB ?: NSNull.null;
+    fields[@"requested_mtp"]=@2;
+    fields[@"turn_count"]=@(turns.size());
+    fields[@"wall_seconds"]=@(totalWallSeconds);
+    fields[@"cold_ttft_ms"]=@(turns[0].ttftMs);
+    fields[@"followup_reuse_ttft_ms"]=@(turns[1].ttftMs);
+    fields[@"thinking_switch_ttft_ms"]=@(turns[2].ttftMs);
+    fields[@"thinking_reuse_ttft_ms"]=@(turns[3].ttftMs);
+    fields[@"turns"]=rows;
+    auto data=[NSJSONSerialization dataWithJSONObject:fields options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys
+                                               error:error];
+    auto folder=[documents URLByAppendingPathComponent:@"benchmarks" isDirectory:YES];
+    if (!data || ![NSFileManager.defaultManager createDirectoryAtURL:folder
+                  withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+    auto safe=[stamp stringByReplacingOccurrencesOfString:@":" withString:@"-"];
+    auto name=[NSString stringWithFormat:@"chat-bench-%@-%@.json",safe,NSUUID.UUID.UUIDString];
+    auto url=[folder URLByAppendingPathComponent:name];
+    return [data writeToURL:url options:NSDataWritingAtomic error:error] ? url : nil;
+}
 } // namespace
 
 @implementation Q4EngineBridge {
@@ -489,21 +744,19 @@ NSURL *exportBenchmark(NSURL *documents,const Engine& engine,Q4TelemetrySnapshot
     _background.store(false);
     _gpuGate->resume();
 }
+- (BOOL)consumeConfirmedWarning:(std::atomic<bool>&)flag {
+    if (!flag.exchange(false)) return NO;
+    if (auto bytes=availableMemory(); bytes && *bytes>=warningFloorBytes) return NO;
+    return YES;
+}
 - (void)releaseIfIdle {
     [self enqueue:^{
         if (!self->_engine->model) return;
-        // Even an advisory warning releases the prompt snapshot. The
-        // headroom checks below govern only the expert pool and MTP depth.
-        if (self->_discardSnapshot.exchange(false)) {
+        if ([self consumeConfirmedWarning:self->_discardSnapshot]) {
             try { self->_engine->model->resetCache(); }
             catch (const std::exception& e) { NSLog(@"Qwen4 cache reset failed: %s",e.what()); }
         }
-        bool warning=self->_warning.exchange(false);
-        if (warning) {
-            if (auto bytes=availableMemory(); bytes && *bytes>=warningFloorBytes) warning=false;
-        }
-        if (!warning && self->_thermal.load()<NSProcessInfoThermalStateSerious) return;
-        self->_engine->releaseHotExperts();
+        if ([self consumeConfirmedWarning:self->_warning]) self->_engine->releaseHotExperts();
     }];
 }
 - (void)memoryWarning:(NSNotification *)notification {
@@ -513,7 +766,6 @@ NSURL *exportBenchmark(NSURL *documents,const Engine& engine,Q4TelemetrySnapshot
 }
 - (void)setThermal:(NSProcessInfoThermalState)state {
     _thermal=state;
-    if (state>=NSProcessInfoThermalStateSerious) [self releaseIfIdle];
 }
 - (void)thermalChanged:(NSNotification *)notification {
     [self setThermal:NSProcessInfo.processInfo.thermalState];
@@ -588,8 +840,8 @@ NSURL *exportBenchmark(NSURL *documents,const Engine& engine,Q4TelemetrySnapshot
             auto uuid=inspection.files[0].generation;
             checkRequest();
             // Model construction performs a second check including fixed
-            // arenas before the first core allocation. MetalContext resolves
-            // default.metallib then qwen4_kernels.metal from the main bundle.
+            // arenas before the first core allocation. MetalContext tries the
+            // bundle's default.metallib, then a sibling library, then MSL.
             auto model=std::make_unique<Qwen4Model>(root,std::move(options));
             checkRequest();
             engine.model=std::move(model);
@@ -613,6 +865,32 @@ NSURL *exportBenchmark(NSURL *documents,const Engine& engine,Q4TelemetrySnapshot
         auto snap=[[Q4TelemetrySnapshot alloc] initWithStats:t thermal:self->_thermal.load()];
         dispatch_async(dispatch_get_main_queue(),^{ completion(snap); });
     }];
+}
+
+// Each generation starts with fresh edge detection for thermal and memory pressure.
+- (void)configurePressure:(GenerationControl&)control {
+    control.memoryWarning=[self] { return bool([self consumeConfirmedWarning:self->_discardSnapshot]); };
+    control.interruptFill=[self,&control] {
+        if (control.cancelled()) return true;
+        if (![self consumeConfirmedWarning:self->_warning]) return false;
+        self->_warning.store(true);
+        return true;
+    };
+    control.pressure=[self,previous=NSProcessInfoThermalStateNominal,low=false](double available) mutable {
+        bool warning=self->_warning.exchange(false);
+        if (warning && available>=warningFloorMB) {
+            if (auto bytes=availableMemory(); bytes && *bytes>=warningFloorBytes) warning=false;
+        }
+        bool falling=!low && available>=0 && available<reduceFloorMB;
+        low=available>=0 && available<reduceFloorMB;
+        if (low && available<criticalFloorMB) return Pressure::Critical;
+        if (warning || falling) return Pressure::Reduce;
+        // Let a simultaneous memory action run first without losing the thermal transition.
+        auto state=self->_thermal.load();
+        bool rising=state>previous && state==NSProcessInfoThermalStateCritical;
+        previous=state;
+        return rising ? Pressure::ThermalCritical : Pressure::Normal;
+    };
 }
 
 - (void)runMessages:(ChatEncoder)encodeChat raw:(NSArray<NSNumber *> *)raw
@@ -693,32 +971,9 @@ NSURL *exportBenchmark(NSURL *documents,const Engine& engine,Q4TelemetrySnapshot
             bool inThinking=!documents && effort!="off";
             control.prefetch=prefetch;
             control.reusePrefix=reusePrefix;
-            control.memoryWarning=[&] { return self->_discardSnapshot.load(); };
+            [self configurePressure:control];
             control.contextLimit=contextLength;
             images.attachEmbeddings(prompt);
-            control.interruptFill=[&] {
-                if (control.cancelled() || self->_thermal.load()>=NSProcessInfoThermalStateSerious) return true;
-                if (!self->_warning.exchange(false)) return false;
-                if (auto bytes=availableMemory(); bytes && *bytes>=warningFloorBytes) return false;
-                self->_warning.store(true);
-                return true;
-            };
-            auto previous=NSProcessInfoThermalStateNominal;
-            bool low=false;
-            control.pressure=[&](double available) {
-                bool warning=self->_warning.exchange(false);
-                if (warning && available>=warningFloorMB) {
-                    if (auto bytes=availableMemory(); bytes && *bytes>=warningFloorBytes) warning=false;
-                }
-                auto state=self->_thermal.load();
-                bool rising=state>previous && state>=NSProcessInfoThermalStateSerious;
-                previous=state;
-                bool falling=!low && available>=0 && available<reduceFloorMB;
-                low=available>=0 && available<reduceFloorMB;
-                if (state==NSProcessInfoThermalStateCritical || (low && available<criticalFloorMB))
-                    return Pressure::Critical;
-                return warning || rising || falling ? Pressure::Reduce : Pressure::Normal;
-            };
             control.progress=[&](std::span<const uint32_t> ids,const RooflineTelemetry& stats) {
                 if (!documents) lastProgress=stats;
                 auto snap=[[Q4TelemetrySnapshot alloc] initWithStats:stats thermal:self->_thermal.load()];
@@ -741,8 +996,7 @@ NSURL *exportBenchmark(NSURL *documents,const Engine& engine,Q4TelemetrySnapshot
                 // Match the Phase 4 warm roofline workload. Exclude lazy pipeline
                 // compilation and pool priming from the measured generation.
                 @autoreleasepool { engine.model->generate(prompt,limit,depth,sampling,control); }
-                previous=NSProcessInfoThermalStateNominal;
-                low=false;
+                [self configurePressure:control];
             }
             if (!control.cancelled()) {
                 auto result=engine.model->generate(prompt,images.attachments,limit,depth,sampling,control);
@@ -824,6 +1078,104 @@ NSURL *exportBenchmark(NSURL *documents,const Engine& engine,Q4TelemetrySnapshot
     options.maxTokens=12;
     [self runMessages:nil raw:nil options:options documents:documents
              progress:plainProgress(progress) completion:completion];
+}
+- (void)runChatBenchmarkInDocuments:(NSURL *)documents progress:(Q4Progress)progress
+                         completion:(Q4Completion)completion {
+    auto request=_epoch.load();
+    bool background=_background.load();
+    auto notify=plainProgress(progress);
+    [self enqueue:^{
+        using Clock=std::chrono::steady_clock;
+        using Milliseconds=std::chrono::duration<double,std::milli>;
+        GenerationControl control;
+        control.cancelled=[&] { return background || self->_background.load() || request!=self->_epoch; };
+        control.prefetch=true;
+        control.contextLimit=32768;
+        auto& engine=*self->_engine;
+        Q4TelemetrySnapshot *final=nil;
+        NSURL *report=nil;
+        NSError *error=nil;
+        BOOL cancelled=NO;
+        bool resetOnExit=false;
+        std::optional<RooflineTelemetry> lastProgress;
+        auto postStage=[&](NSString *stage,const RooflineTelemetry& stats) {
+            auto snap=[[Q4TelemetrySnapshot alloc] initWithStats:stats thermal:self->_thermal.load()];
+            postProgress(notify,nil,stage,NO,snap);
+        };
+        try {
+            if (control.cancelled()) throw RequestCancelled{};
+            if (!engine.model || !engine.tokenizer) throw std::runtime_error("Load a model first.");
+            engine.model->resetCache();
+            resetOnExit=true;
+            postStage(@"Warmup",{});
+            auto warmupIds=engine.tokenizer->chatTurns({},
+                "Briefly explain why unified memory helps on-device LLM inference on iPhone，并用一句话总结。","off",true);
+#ifdef Q4IOS_TESTING
+            if (engine.profile==Profile::Mini) for (auto& t:warmupIds) t%=512;
+#endif
+            auto warmupSampling=chatSampling("off",17);
+            auto warmupControl=control;
+            warmupControl.reusePrefix=false;
+            [self configurePressure:warmupControl];
+            @autoreleasepool { engine.model->generate(warmupIds,8,2,warmupSampling,warmupControl); }
+            if (control.cancelled()) throw RequestCancelled{};
+            engine.model->resetCache();
+
+            control.reusePrefix=true;
+            auto turns=chatBenchmarkTurns();
+            std::vector<ChatTurn> history;
+            for (auto& turn:turns) {
+                if (control.cancelled()) throw RequestCancelled{};
+                [self configurePressure:control];
+                postStage(turn.label,turn.telemetry);
+                Clock::time_point turnStart;
+                control.progress=[&](std::span<const uint32_t> ids,const RooflineTelemetry& stats) {
+                    if (!ids.empty() && !turn.ttftMs) turn.ttftMs=Milliseconds(Clock::now()-turnStart).count();
+                    lastProgress=stats;
+                    postStage(turn.label,stats);
+                };
+                turnStart=Clock::now();
+                auto promptIds=engine.tokenizer->chatTurns(history,turn.prompt,turn.effort,true,{});
+#ifdef Q4IOS_TESTING
+                if (engine.profile==Profile::Mini) for (auto& t:promptIds) t%=512;
+#endif
+                Generation result;
+                @autoreleasepool {
+                    result=engine.model->generate(promptIds,turn.maxTokens,2,turn.sampling,control);
+                }
+                turn.wallMs=Milliseconds(Clock::now()-turnStart).count();
+                if (control.cancelled()) throw RequestCancelled{};
+                if (!turn.ttftMs) turn.ttftMs=turn.wallMs;
+                turn.promptTokens=promptIds.size();
+                history.push_back(recordReply(turn,result,*engine.tokenizer));
+            }
+            engine.stats=aggregateChat(turns);
+            final=[[Q4TelemetrySnapshot alloc] initWithStats:engine.stats thermal:self->_thermal.load()];
+            if (documents && !control.cancelled())
+                report=exportChatBenchmark(documents,engine,final,turns,&error);
+            // Stop can also arrive during final reply decoding or JSON serialization.
+            if (control.cancelled()) throw RequestCancelled{};
+        } catch (const RequestCancelled&) {
+            cancelled=YES;
+        } catch (const GpuSubmissionAborted&) {
+            cancelled=YES;
+            resetOnExit=false;
+            if (lastProgress) {
+                engine.stats=*lastProgress;
+                final=[[Q4TelemetrySnapshot alloc] initWithStats:engine.stats thermal:self->_thermal.load()];
+            }
+        } catch (const std::exception& e) { error=failure(text(e.what())); }
+        // Drop the saved prompt and shrink KV on completion or a foreground Stop.
+        // An aborted GPU submission must never attempt another reset on this request.
+        if (resetOnExit && (!control.cancelled() || (cancelled && !self->_background.load() &&
+                                                    !self->_gpuGate->suspended()))) {
+            try { engine.model->resetCache(); }
+            catch (const GpuSubmissionAborted&) { cancelled=YES; }
+            catch (const std::exception& e) { if (!error) error=failure(text(e.what())); }
+        }
+        cancelled=cancelled || control.cancelled();
+        dispatch_async(dispatch_get_main_queue(),^{ completion(final,report,cancelled,error); });
+    }];
 }
 #ifdef Q4IOS_TESTING
 - (instancetype)initForMiniWithAvailableMemory:(uint64_t (^)(void))memory {

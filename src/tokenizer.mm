@@ -381,18 +381,21 @@ struct Tokenizer::Impl {
         plain(data.substr(start));
     }
 
-    std::vector<uint32_t> chat(std::span<const ChatTurn> history, std::string_view prompt,
-                               std::string_view system, std::string_view effort, bool preserveThinking,
-                               std::span<const ImageGrid> promptImages={}) const {
-        validateEffort(effort);
+    // Keep the legacy turn API zero-copy. Both entry points use the same
+    // segment boundaries, and only scaffolding can produce control IDs.
+    struct Chat {
+        const Impl& tok;
         std::vector<uint32_t> ids;
-        auto turn=[&](std::string_view header,std::string_view content) {
-            encode(header,true,ids);
-            encode(content,false,ids);
-            encode("<|im_end|>\n",true,ids);
-        };
-        auto beginExchange=[&](std::string_view user,std::span<const ImageGrid> images) {
-            encode("<|im_start|>user\n",true,ids);
+        Chat(const Impl& tokenizer,std::string_view effort) : tok(tokenizer) {
+            system("Reasoning effort is set to "+std::string(effort)+".");
+        }
+        void system(std::string_view text) {
+            tok.encode("<|im_start|>system\n",true,ids);
+            tok.encode(text,false,ids);
+            tok.encode("<|im_end|>\n",true,ids);
+        }
+        void user(std::string_view text,std::span<const ImageGrid> images) {
+            tok.encode("<|im_start|>user\n",true,ids);
             for (auto grid:images) {
                 const size_t n=frameSize(grid);
                 for (uint32_t frame=0;frame<grid.t;++frame) {
@@ -401,22 +404,26 @@ struct Tokenizer::Impl {
                     ids.push_back(visionEnd);
                 }
             }
-            encode(user,false,ids);
-            encode("<|im_end|>\n<|im_start|>assistant\n<think>",true,ids);
-        };
-        turn("<|im_start|>system\n","Reasoning effort is set to "+std::string(effort)+".");
-        if (!system.empty()) turn("<|im_start|>system\n",system);
-        for (const auto& previous:history) {
-            beginExchange(previous.user,previous.images);
-            if (preserveThinking) encode(strip(previous.reasoning),false,ids);
-            ids.push_back(thinkEnd);
-            encode(strip(previous.assistant),false,ids);
-            encode("<|im_end|>\n",true,ids);
+            tok.encode(text,false,ids);
+            tok.encode("<|im_end|>\n",true,ids);
         }
-        beginExchange(prompt,promptImages);
-        if (effort=="off") ids.push_back(thinkEnd);
-        return ids;
-    }
+        void generationPrompt(bool off) {
+            tok.encode("<|im_start|>assistant\n<think>",true,ids);
+            if (off) ids.push_back(thinkEnd);
+        }
+        void assistant(std::string_view text,std::string_view reasoning,bool preserve) {
+            generationPrompt(false);
+            if (preserve) tok.encode(strip(reasoning),false,ids);
+            ids.push_back(thinkEnd);
+            tok.encode(strip(text),false,ids);
+            tok.encode("<|im_end|>\n",true,ids);
+        }
+        void tool(std::string_view text) {
+            tok.encode("<|im_start|>tool\n",true,ids);
+            tok.encode(text,false,ids);
+            tok.encode("\n<|im_end|>\n",true,ids);
+        }
+    };
 };
 
 Tokenizer::Tokenizer(const std::filesystem::path& path) : impl_(std::make_shared<Impl>(path)) {}
@@ -462,7 +469,39 @@ void Tokenizer::validateEffort(std::string_view effort) {
 std::vector<uint32_t> Tokenizer::chatTurns(std::span<const ChatTurn> history, std::string_view prompt,
                                            std::string_view effort, bool preserveThinking,
                                            std::string_view system, std::span<const ImageGrid> promptImages) const {
-    return impl_->chat(history,prompt,system,effort,preserveThinking,promptImages);
+    validateEffort(effort);
+    Impl::Chat chat(*impl_,effort);
+    if (!system.empty()) chat.system(system);
+    for (const auto& previous:history) {
+        chat.user(previous.user,previous.images);
+        chat.assistant(previous.assistant,previous.reasoning,preserveThinking);
+    }
+    chat.user(prompt,promptImages);
+    chat.generationPrompt(effort=="off");
+    return std::move(chat.ids);
+}
+std::vector<uint32_t> Tokenizer::chatMessages(std::span<const ChatMessage> messages,
+                                              std::string_view effort,bool preserveThinking,
+                                              bool addGenerationPrompt) const {
+    validateEffort(effort);
+    // With no user message, retain every assistant's reasoning.
+    size_t lastUser=0;
+    for (size_t i=0;i<messages.size();++i) {
+        const auto& role=messages[i].role;
+        if (role=="user") lastUser=i;
+        else if (role!="system" && role!="developer" && role!="assistant" && role!="tool")
+            throw std::invalid_argument("unsupported message role");
+    }
+    Impl::Chat chat(*impl_,effort);
+    for (size_t i=0;i<messages.size();++i) {
+        const auto& m=messages[i];
+        if (m.role=="user") chat.user(m.content,m.images);
+        else if (m.role=="assistant") chat.assistant(m.content,m.reasoning,preserveThinking || i>=lastUser);
+        else if (m.role=="tool") chat.tool(m.content);
+        else chat.system(m.content);
+    }
+    if (addGenerationPrompt) chat.generationPrompt(effort=="off");
+    return std::move(chat.ids);
 }
 std::vector<size_t> Tokenizer::findVisualRuns(std::span<const uint32_t> ids,
                                               std::span<const ImageGrid> grids, uint32_t padId) {
@@ -497,6 +536,6 @@ std::vector<uint32_t> Tokenizer::chatTurns(std::span<const std::string> turns) c
 }
 std::vector<uint32_t> Tokenizer::chat(std::string_view user, std::string_view system,
                                       std::string_view effort) const {
-    return impl_->chat({},user,system,effort,true);
+    return chatTurns({},user,effort,true,system);
 }
 } // namespace q4ios

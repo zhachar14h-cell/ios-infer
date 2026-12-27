@@ -93,6 +93,8 @@ struct MetalContext::Impl {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
+    std::string librarySource;
+    bool precompiled = false;
     std::filesystem::path sourcePath;
     std::mutex mppLock;
     bool mppTried = false;
@@ -135,13 +137,23 @@ MetalContext::MetalContext(const std::filesystem::path& source, std::shared_ptr<
         requireMetal(p.queue, nil, "command queue");
         NSError* error = nil;
         auto bundle = NSBundle.mainBundle;
-        auto url = [bundle URLForResource:@"default" withExtension:@"metallib"];
+        NSURL* url = nil;
         id<MTLLibrary> lib = nil;
-        if (url) lib = [p.device newLibraryWithURL:url error:&error];
+        if (![NSProcessInfo.processInfo.environment[@"Q4IOS_DISABLE_METALLIB"] isEqualToString:@"1"]) {
+            url = [bundle URLForResource:@"default" withExtension:@"metallib"];
+            if (url) lib = [p.device newLibraryWithURL:url error:&error];
+            if (!lib) {
+                url = [bundle.executableURL.URLByDeletingLastPathComponent
+                       URLByAppendingPathComponent:@"qwen4_kernels.metallib"];
+                if ([url checkResourceIsReachableAndReturnError:nil])
+                    lib = [p.device newLibraryWithURL:url error:&error];
+            }
+        }
+        p.precompiled = lib != nil;
         if (!lib) {
-            NSString* path = [bundle pathForResource:@"qwen4_kernels" ofType:@"metal"];
-            if (!path) path = [NSString stringWithUTF8String:source.c_str()];
-            auto msl = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&error];
+            url = [bundle URLForResource:@"qwen4_kernels" withExtension:@"metal"];
+            if (!url) url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:source.c_str()]];
+            auto msl = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:&error];
             requireMetal(msl, error, "read MSL");
             // Keep the Phase 4 arithmetic in both library paths. The live
             // widening probe below rejects devices that flush half subnormals.
@@ -154,6 +166,7 @@ MetalContext::MetalContext(const std::filesystem::path& source, std::shared_ptr<
         }
         requireMetal(lib, error, "Metal library");
         p.library = lib;
+        p.librarySource = url.fileSystemRepresentation;
         auto widen = pipeline(p.device,lib,@"q4_widen");
         auto input = [p.device newBufferWithLength:2048 options:MTLResourceStorageModeShared];
         auto output = [p.device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
@@ -184,6 +197,8 @@ MetalContext::MetalContext(const std::filesystem::path& source, std::shared_ptr<
 void* MetalContext::library() const { return (__bridge void*)impl_->library; }
 void* MetalContext::queue() const { return (__bridge void*)impl_->queue; }
 void* MetalContext::device() const { return (__bridge void*)impl_->device; }
+std::string MetalContext::librarySource() const { return impl_->librarySource; }
+bool MetalContext::usedPrecompiledLibrary() const { return impl_->precompiled; }
 bool MetalContext::hasNeuralAccelerators() const {
     return [impl_->device supportsFamily:MTLGPUFamilyApple10];
 }

@@ -38,15 +38,21 @@ template<std::size_t N> bool matches(const std::array<uint8_t, N>& data, const c
     return true;
 }
 
-bool affine(Codec c) { return c >= Codec::Q2_5 && c <= Codec::Q4_25; }
-bool validCore(Codec c, Profile p) {
-    return affine(c) || (p == Profile::Mini && (c == Codec::BF16 || c == Codec::FP32));
+bool routedAffine(Codec c) { return c >= Codec::Q2_5 && c <= Codec::Q4_25; }
+bool wideAffine(Codec c) { return c == Codec::Q6_5 || c == Codec::Q8_5; }
+bool validRouted(Codec c, Profile p) {
+    return routedAffine(c) || (p == Profile::Mini && (c == Codec::BF16 || c == Codec::FP32));
 }
-uint32_t group(Codec c) { return c == Codec::Q4_25 ? 128 : affine(c) ? 64 : 1; }
+bool validCore(Codec c, Profile p) { return wideAffine(c) || validRouted(c, p); }
+uint32_t group(Codec c) {
+    return c == Codec::Q4_25 ? 128 : (routedAffine(c) || wideAffine(c)) ? 64 : 1;
+}
 uint32_t rowBytes(uint32_t width, Codec codec, bool mini) {
     if (mini && codec == Codec::Q4_25 && width == 64) width = 128;
     check(width % group(codec) == 0, "incomplete group");
     switch (codec) {
+    case Codec::Q6_5: return width/64*sizeof(Q6Group);
+    case Codec::Q8_5: return width/64*sizeof(Q8Group);
     case Codec::Q2_5: return width/64*20;
     case Codec::Q3_5: return width/64*28;
     case Codec::Q4_25: return width/128*68;
@@ -92,7 +98,7 @@ void checkHeader(const Header& h, Role role, Profile profile, uint64_t size) {
             count = h.recordCount;
         }
         stride = sizeof(HotExpert);
-        check(h.recordCount == count && validCore(h.codec, profile), "expert profile");
+        check(h.recordCount == count && validRouted(h.codec, profile), "expert profile");
         auto bytes = 2*h.intermediate*rowBytes(h.hidden, h.codec, mini)
                      + h.hidden*rowBytes(h.intermediate, h.codec, mini);
         check(h.recordStride == up(bytes, page) && h.extent == count*h.recordStride, "expert length");
@@ -138,7 +144,7 @@ void checkCore(const Header& h, const Header& routed, const Header& ple,
                std::span<const CoreEntry> entries, Profile profile) {
     const bool mini = profile == Profile::Mini;
     std::span<const Rule> rules = mini ? std::span<const Rule>(miniRules) : std::span<const Rule>(fullRules);
-    if (mini) check(affine(routed.codec) ? ple.codec == Codec::PLE_I8 || ple.codec == Codec::PLE_Q4 :
+    if (mini) check(routedAffine(routed.codec) ? ple.codec == Codec::PLE_I8 || ple.codec == Codec::PLE_Q4 :
                     ple.codec == routed.codec, "inconsistent Mini profile");
     // Only the original all-FP32 Mini parity fixture stores sensitive tensors as FP32.
     const bool fp32Fixture = mini && routed.codec == Codec::FP32 &&
@@ -153,7 +159,10 @@ void checkCore(const Header& h, const Header& routed, const Header& ple,
         auto codec = e.codec();
         switch (r.policy) {
         case Projection: check(validCore(codec, profile), "unsupported core codec"); break;
-        case HcMix: check(codec == sensitive || (!mini && codec == Codec::Q4_25), "wrong tensor codec"); break;
+        case HcMix:
+            check(codec == sensitive || wideAffine(codec) || (!mini && codec == Codec::Q4_25),
+                  "wrong tensor codec");
+            break;
         case Sensitive: codec = sensitive; break;
         case Hash: codec = Codec::I64; break;
         }
